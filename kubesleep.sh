@@ -3,7 +3,7 @@
 # on one or more clusters. Needs bash 4+, kubectl, tar; git only for --push/--pull.
 set -euo pipefail
 
-VERSION=0.2.0
+VERSION=0.3.0
 SYSTEM_NS=" kube-system kube-public kube-node-lease "
 
 usage() {
@@ -17,8 +17,9 @@ Cluster commands (use the current kubectl context, or --context):
   --backup              Save the state of NAMESPACE(s). Changes nothing in the cluster.
   --shutdown            Save the state, then: suspend CronJobs and running Jobs,
                         scale Deployments and StatefulSets to 0, hibernate CNPG clusters.
-  --restore             Put back the saved state. Without NAMESPACE: every namespace in
-                        the activity. Order: CNPG -> StatefulSets -> Deployments -> Jobs -> CronJobs.
+                        Safe to re-run: an existing backup is reused, never overwritten.
+  --restore             Put back the saved state, namespaces in the order given. Without
+                        NAMESPACE: every namespace in the activity, alphabetically. Order: CNPG -> StatefulSets -> Deployments -> Jobs -> CronJobs.
   --status              Compare the live state with the saved state.
 
 Archive commands (no cluster access):
@@ -44,8 +45,9 @@ Options:
   --timeout SECONDS     Per-wait timeout (default: 300).
   --dry-run             Show what would change; write and change nothing.
   --yes                 Do not ask for confirmation (for scripts).
-  --force               Allow: system namespaces, overwriting a --backup or --import,
-                        restoring to a cluster whose API server differs from the saved one.
+  --force               Allow: system or infrastructure namespaces (CSI, CNPG operator,
+                        Argo CD, ingress, CNI...), overwriting a --backup or --import,
+                        using a folder saved from a different cluster (rebuilt cluster).
   -h, --help            Show this help.
   --version             Show the version.
 
@@ -101,7 +103,7 @@ done
 safe_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; }
 [[ -z $ACTIVITY ]] || safe_name "$ACTIVITY" || usage_err "bad --activity name: $ACTIVITY (letters, digits, . _ @ -)"
 [[ -z $CLUSTER ]] || safe_name "$CLUSTER" || usage_err "bad --cluster name: $CLUSTER (letters, digits, . _ @ -)"
-for ns in "${NAMESPACES[@]}"; do
+for ns in ${NAMESPACES[@]+"${NAMESPACES[@]}"}; do
   [[ $ns =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || usage_err "bad namespace name: $ns"
 done
 
@@ -133,28 +135,31 @@ resolve_cluster() {
   ctx=${CONTEXT:-$(kc config current-context 2>/dev/null || true)}
   [[ -n $ctx ]] || die "no kubectl context: set one or pass --context"
   SERVER=$(kc config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+  # the kube-system UID is the same from every machine and unique per cluster; the URL is not
+  CLUSTER_ID=$(kc get namespace kube-system -o jsonpath='{.metadata.uid}') || die "cannot reach the cluster (context $ctx)"
   [[ -n $CLUSTER ]] || CLUSTER=$(printf '%s' "$ctx" | tr -c 'A-Za-z0-9._@-' '_')
   CTX_NAME=$ctx
   HAS_CNPG=0
   kc api-resources --api-group=postgresql.cnpg.io -o name 2>/dev/null | grep -q '^clusters\.' && HAS_CNPG=1 || true
 }
 
-# The same folder must never mix two clusters: compare the API server URL.
+# The same folder must never mix two clusters: compare the cluster ID (kube-system UID).
 check_server() {
   local saved
   [[ -f $CDIR/meta.txt ]] || return 0
-  saved=$(sed -n 's/^server=//p' "$CDIR/meta.txt")
-  [[ $saved == "$SERVER" ]] && return 0
-  ((FORCE)) && { warn "saved server $saved differs from $SERVER (--force given)"; return 0; }
-  die "folder $CDIR belongs to API server $saved, but the context points to $SERVER.
-Use --cluster NAME to pick another folder, or --force to restore onto a different cluster on purpose."
+  saved=$(sed -n 's/^cluster_id=//p' "$CDIR/meta.txt")
+  [[ $saved == "$CLUSTER_ID" ]] && return 0
+  ((FORCE)) && { warn "folder belongs to cluster ID $saved, this is $CLUSTER_ID (--force given)"; return 0; }
+  die "folder $CDIR belongs to another cluster (ID $saved, saved server $(sed -n 's/^server=//p' "$CDIR/meta.txt")),
+but the context points to cluster ID $CLUSTER_ID ($SERVER).
+Use --cluster NAME to pick another folder, or --force to restore onto a rebuilt cluster on purpose."
 }
 
 write_meta() {
   ((DRY)) && return 0
   mkdir -p "$CDIR"
-  [[ -f $CDIR/meta.txt ]] || printf 'cluster=%s\ncontext=%s\nserver=%s\ncreated=%s\nuser=%s\nhost=%s\nkubesleep=%s\n' \
-    "$CLUSTER" "$CTX_NAME" "$SERVER" "$(date -u +%FT%TZ)" "${USER:-$(id -un)}" "$(hostname)" "$VERSION" >"$CDIR/meta.txt"
+  [[ -f $CDIR/meta.txt ]] || printf 'cluster=%s\ncluster_id=%s\ncontext=%s\nserver=%s\ncreated=%s\nuser=%s\nhost=%s\nkubesleep=%s\n' \
+    "$CLUSTER" "$CLUSTER_ID" "$CTX_NAME" "$SERVER" "$(date -u +%FT%TZ)" "${USER:-$(id -un)}" "$(hostname)" "$VERSION" >"$CDIR/meta.txt"
 }
 
 newest_activity() {
@@ -173,14 +178,25 @@ snapshot() {
   local ns=$1
   echo "# kubesleep $VERSION backup of namespace $ns on $CLUSTER ($SERVER), $(date -u +%FT%TZ)"
   echo "# kind name value"
-  kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind} {.metadata.name} {.spec.replicas}{"\n"}{end}'
+  kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind} {.metadata.name} {.spec.replicas}{"\n"}{end}' || return 1
   # suspend is unset (= false) on most objects
   kc -n "$ns" get cronjobs,jobs -o jsonpath='{range .items[*]}{.kind} {.metadata.name} {.spec.suspend}{"\n"}{end}' \
-    | awk 'NF==2 {$3="false"} {print}'
+    | awk 'NF==2 {$3="false"} {print}' || return 1
   if ((HAS_CNPG)); then
     kc -n "$ns" get clusters.postgresql.cnpg.io -o jsonpath='{range .items[*]}CNPGCluster {.metadata.name} {.metadata.annotations.cnpg\.io/hibernation}{"\n"}{end}' \
-      | awk 'NF==2 {$3="off"} {print}'
+      | awk 'NF==2 {$3="off"} {print}' || return 1
   fi
+}
+
+# Namespaces that run what kubesleep itself (or the restore) depends on.
+INFRA_IMAGES='csi-provisioner|cloudnative-pg/cloudnative-pg|argocd|ingress-nginx/controller|emissary|metallb|cert-manager|calico|cilium|coredns|kube-proxy|rook/ceph|kyverno|gatekeeper'
+infra_guard() {
+  local hit
+  hit=$(kc -n "$1" get deployments,statefulsets,daemonsets -o jsonpath='{range .items[*]}{range .spec.template.spec.containers[*]}{.image}{"\n"}{end}{end}' | { grep -oE "$INFRA_IMAGES" || true; } | sort -u | tr '\n' ' ')
+  [[ -z $hit ]] && return 0
+  ((FORCE)) && { warn "$1 runs cluster infrastructure ($hit) (--force given)"; return 0; }
+  die "$1 runs cluster infrastructure ($hit). Sleeping it can break storage, networking,
+operators or the restore itself. Leave it running, or pass --force if you are sure."
 }
 
 of_kind() { awk -v k="$2" '$1==k' "$1"; }
@@ -188,8 +204,17 @@ of_kind() { awk -v k="$2" '$1==k' "$1"; }
 # Read-only warnings about things kubesleep cannot hold down.
 preflight() {
   local ns=$1 out
-  out=$(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.annotations.argocd\.argoproj\.io/tracking-id}{.metadata.labels.kustomize\.toolkit\.fluxcd\.io/name}{.metadata.labels.helm\.toolkit\.fluxcd\.io/name}{"\n"}{end}' | awk 'NF==2 {split($2,a,":"); print "    " $1 "  (app: " a[1] ")"}')
-  [[ -z $out ]] || warn "$ns: managed by Argo CD/Flux. If its app has automated sync with self-heal, pause it first or it will scale back up:
+  local app auto
+  # Argo CD: warn only for apps with automated sync (those can undo the shutdown)
+  for app in $(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.metadata.annotations.argocd\.argoproj\.io/tracking-id}{"\n"}{end}' | cut -d: -f1 | sort -u); do
+    if auto=$(kc get applications.argoproj.io -A --field-selector "metadata.name=${app#*_}" -o jsonpath='{.items[*].spec.syncPolicy.automated}' 2>/dev/null); then
+      [[ -z $auto ]] || warn "$ns: Argo CD app $app has automated sync ($auto); pause it first or it may scale the workloads back up."
+    else
+      warn "$ns: managed by Argo CD app $app; could not read its sync policy. If it auto-syncs with self-heal, pause it first."
+    fi
+  done
+  out=$(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.labels.kustomize\.toolkit\.fluxcd\.io/name}{.metadata.labels.helm\.toolkit\.fluxcd\.io/name}{"\n"}{end}' | awk 'NF==2 {print "    " $1 "  (Flux: " $2 ")"}')
+  [[ -z $out ]] || warn "$ns: managed by Flux. Suspend the Kustomization/HelmRelease first or it may scale back up:
 $out"
   out=$(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.ownerReferences[0].kind}{"\n"}{end}' | awk 'NF==2 {print "    " $1 "  (owner: " $2 ")"}')
   [[ -z $out ]] || warn "$ns: owned by an operator, which may undo the scale:
@@ -340,11 +365,8 @@ cmd_cluster() {
       backup|shutdown)
         kc get namespace "$ns" >/dev/null 2>&1 || die "namespace $ns not found on $CLUSTER"
         [[ $SYSTEM_NS != *" $ns "* ]] || ((FORCE)) || die "$ns is a system namespace; use --force if you really mean it"
-        if [[ -e $f ]]; then
-          [[ $CMD == shutdown ]] && die "$f already exists: $ns was already shut down in activity $ACTIVITY.
-Restore it first, or use another --activity. (Never overwritten: it holds the real replica counts.)"
-          ((FORCE)) || die "$f already exists; use --force to overwrite"
-        fi
+        infra_guard "$ns"
+        if [[ -e $f && $CMD == backup ]] && ! ((FORCE)); then die "$f already exists; use --force to overwrite"; fi
         preflight "$ns" ;;
       *) [[ -f $f ]] || die "no backup for $ns in $CDIR" ;;
     esac
@@ -355,7 +377,8 @@ Restore it first, or use another --activity. (Never overwritten: it holds the re
       write_meta
       for ns in "${NAMESPACES[@]}"; do
         if ((DRY)); then snapshot "$ns"; continue; fi
-        snapshot "$ns" >"$CDIR/$ns.backup.tmp" && mv "$CDIR/$ns.backup.tmp" "$CDIR/$ns.backup"
+        snapshot "$ns" >"$CDIR/$ns.backup.tmp" || die "could not read the state of $ns"
+        mv "$CDIR/$ns.backup.tmp" "$CDIR/$ns.backup"
         echo "Saved $ns: $(grep -vc '^#' "$CDIR/$ns.backup") objects -> $CDIR/$ns.backup"
       done ;;
     shutdown)
@@ -363,11 +386,16 @@ Restore it first, or use another --activity. (Never overwritten: it holds the re
       write_meta
       for ns in "${NAMESPACES[@]}"; do
         f=$CDIR/$ns.backup
-        ((DRY)) && f=$(mktemp)
-        snapshot "$ns" >"$f.tmp" && mv "$f.tmp" "$f"
-        echo "== $ns: saved $(grep -vc '^#' "$f") objects"
+        if [[ -f $f ]]; then
+          # a re-run (e.g. after a half-failed shutdown) must keep the first, real counts
+          echo "== $ns: reusing existing backup ($(grep -vc '^#' "$f") objects)"
+        else
+          ((DRY)) && f=$(mktemp)
+          snapshot "$ns" >"$f.tmp" && mv "$f.tmp" "$f" || die "could not read the state of $ns; nothing changed in it"
+          echo "== $ns: saved $(grep -vc '^#' "$f") objects"
+        fi
         shutdown_ns "$ns" "$f" || rc=1
-        ((DRY)) && rm -f "$f"
+        if ((DRY)) && [[ $f != "$CDIR/$ns.backup" ]]; then rm -f "$f"; fi
         if ((WAIT && !DRY)); then wait_down "$ns" || rc=1; fi
       done
       ((DRY)) || echo "Done. Restore with: kubesleep ${NAMESPACES[*]} --restore --activity $ACTIVITY${CONTEXT:+ --context $CONTEXT} --cluster $CLUSTER" ;;
@@ -449,7 +477,7 @@ cmd_push() {
   git -C "$r" add "archives/$ACTIVITY.tar.gz"
   if git -C "$r" diff --cached --quiet; then echo "Repo already has this archive"; return 0; fi
   git -C "$r" config user.email >/dev/null || id=(-c user.name=kubesleep -c "user.email=kubesleep@$(hostname)")
-  git -C "$r" "${id[@]}" commit -q -m "kubesleep: $ACTIVITY from $(hostname) at $(date -u +%FT%TZ)"
+  git -C "$r" ${id[@]+"${id[@]}"} commit -q -m "kubesleep: $ACTIVITY from $(hostname) at $(date -u +%FT%TZ)"
   git -C "$r" push -q origin HEAD
   echo "Pushed archives/$ACTIVITY.tar.gz to $REPO"
 }

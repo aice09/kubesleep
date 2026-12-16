@@ -21,15 +21,15 @@ sudo install -m 755 kubesleep/kubesleep.sh /usr/local/bin/kubesleep
 sudo install -d -m 2775 -g ops /var/lib/kubesleep
 ```
 
-Requirements: bash 4+, kubectl, tar, plus git for `--push` and `--pull`. jq is not needed.
+Requirements: bash 4.2+, kubectl, tar, plus git for `--push` and `--pull`. jq is not needed. Run it where kubectl can reach the cluster: a control-plane node or an admin host with a kubeconfig.
 
 ## Commands
 
 | Command | Purpose | Changes the cluster? |
 |---------|---------|----------------------|
 | `NS... --backup` | Save the state of the namespaces | No |
-| `NS... --shutdown` | Save the state, then scale to zero (see table below) | **Yes** |
-| `[NS...] --restore` | Put the saved state back. Without NS, restores every namespace in the activity. | **Yes** |
+| `NS... --shutdown` | Save the state, then scale to zero (see table below). Safe to re-run: an existing backup is reused, never overwritten. | **Yes** |
+| `[NS...] --restore` | Put the saved state back, namespaces **in the order given**. Without NS, restores every namespace in the activity, alphabetically. | **Yes** |
 | `[NS...] --status` | Show saved and live state side by side (`OK` / `ASLEEP` / `DIFFERENT` / `MISSING`) | No |
 | `--list` | List activities, clusters, namespaces and archives | No |
 | `--tar` | Pack the activity into `archives/<activity>.tar.gz` | No |
@@ -53,7 +53,7 @@ Requirements: bash 4+, kubectl, tar, plus git for `--push` and `--pull`. jq is n
 | `--timeout SEC` | 300 | Timeout for each wait |
 | `--dry-run` | off | Print what would change; write and change nothing |
 | `--yes` | off | Skip the confirmation prompt |
-| `--force` | off | Allow system namespaces, overwriting a `--backup` or `--import`, or restoring onto a cluster whose API server differs from the saved one |
+| `--force` | off | Allow system or infrastructure namespaces, overwriting a `--backup` or `--import`, or using a folder saved from a different cluster (for example a rebuilt one) |
 
 ## What happens to each kind of object
 
@@ -64,16 +64,27 @@ Requirements: bash 4+, kubectl, tar, plus git for `--push` and `--pull`. jq is n
 | Job (finished) | left alone | left alone | |
 | Deployment | `replicas: 0` | saved count, after StatefulSets | |
 | StatefulSet | `replicas: 0` | saved count, **before** Deployments | PVCs are kept. |
-| CNPG `Cluster` | annotation `cnpg.io/hibernation=on` (done **last**) | annotation removed (done **first**) | The pods stop, and the data PVCs are kept. Only handled when the CNPG CRD exists. |
+| CNPG `Cluster` | annotation `cnpg.io/hibernation=on` (done **last**) | annotation removed (done **first**) | The pods stop, and the data PVCs are kept. Only handled when the CNPG CRD exists. ⚠ **Not yet tested end to end** (see Test). Try it on a scratch CNPG cluster before a real window. |
 | DaemonSet, bare Pod, Service, PVC, Secret, Ingress | left alone | left alone | Data and configuration are never touched. |
 
 Restore order inside a namespace: **CNPG → StatefulSets → Deployments → Jobs → CronJobs**, so databases are up before the apps that use them. With `--wait`, each step waits until it is ready.
+
+### Infrastructure namespaces are refused
+
+`--backup` and `--shutdown` refuse, unless you pass `--force`:
+- `kube-system`, `kube-public` and `kube-node-lease`
+- any namespace that runs cluster infrastructure: CSI provisioners, the CNPG operator, Argo CD, ingress or Emissary, MetalLB, cert-manager, Calico or Cilium, CoreDNS, Rook, Kyverno or Gatekeeper
+
+Sleeping these can break storage, networking, or the restore itself. For example, CNPG can't hibernate or wake a database while its operator is asleep.
+
+If one application namespace depends on another, restore them in order, for example `kubesleep shared-db app1 app2 --restore --activity A`.
 
 ### Warnings before a shutdown
 
 kubesleep only reads the cluster for these checks and prints a `WARN` line for anything that can undo the shutdown or that kubesleep can't stop:
 
-- workloads managed by **Argo CD or Flux**, with the app name. If an app has automated sync with self-heal, pause it first.
+- **Argo CD** apps that have automated sync turned on, since they can scale workloads back up. Apps on manual sync produce no warning.
+- workloads managed by **Flux**
 - workloads **owned by an operator**
 - **pods it can't stop**: bare pods, or pods owned by something other than a ReplicaSet, StatefulSet, Job, DaemonSet or CNPG
 - **running Jobs**
@@ -98,7 +109,7 @@ kubesleep only reads the cluster for these checks and prints a `WARN` line for a
 A `.backup` file is plain text, one object per line, so you can read it and restore by hand in an emergency:
 
 ```
-# kubesleep 0.2.0 backup of namespace app1 on prod-n1 (https://10.0.0.1:6443), 2026-12-20T01:00:00Z
+# kubesleep 0.3.0 backup of namespace app1 on prod-n1 (https://10.0.0.1:6443), 2026-12-20T01:00:00Z
 # kind name value
 Deployment web 3
 StatefulSet db 1
@@ -119,7 +130,7 @@ kubesleep app9 --shutdown --activity 2026-12-20-maint --context lab  --cluster l
 kubesleep --restore --activity 2026-12-20-maint --context prod --cluster prod-n1
 ```
 
-- **Safety:** `meta.txt` records the cluster's API server URL. kubesleep refuses to write to or restore from a folder that belongs to a different API server, so a wrong context can't wake the wrong cluster. Use `--force` only to restore onto a rebuilt cluster on purpose.
+- **Safety:** `meta.txt` records the cluster's identity: the UID of its `kube-system` namespace. That UID is the same from every machine and every API server address, and it is unique per cluster. kubesleep refuses to use a folder that belongs to another cluster, so a wrong context can't wake the wrong cluster. A restore from another host or through another API endpoint still works. Use `--force` only to restore onto a rebuilt cluster on purpose.
 - **Use `--cluster`** when contexts share a name. Every kubespray cluster's context is called `kubernetes-admin@cluster.local`.
 
 ## Archives and Git
@@ -153,9 +164,11 @@ kubesleep --import ./2026-12-20-maint.tar.gz     # or from a copied file
 - **DaemonSets and bare Pods** are not stopped.
 - **Argo CD, Flux and KEDA** are detected and warned about, not paused.
 - **Other database operators** (Zalando, Crunchy, MongoDB…) are only flagged by the "owned by an operator" warning.
+- **CNPG:** hibernation is not yet tested end to end; the test cluster could not create volumes at the time.
+- **Re-running a shutdown** reuses the first backup, so objects created after it are not stopped by the re-run.
 - **HPA:** at 0 replicas an HPA does nothing; after restore it takes over again.
 - **Restore count:** restore sets the saved count, even if someone changed it in Git during the window.
 
 ## Test
 
-`./test.sh` runs an end-to-end test against the current cluster. It creates two scratch namespaces, runs every command (including push and pull through a local Git repo, a path-traversal import, and a wrong-cluster restore), checks 28 results, then deletes everything. `TEST_CNPG=1 TEST_STORAGE_CLASS=<sc> ./test.sh` adds a CNPG hibernation round trip.
+`./test.sh` runs an end-to-end test against the current cluster. It creates two scratch namespaces, runs every command (including push and pull through a local Git repo, a path-traversal import, a wrong-cluster restore, another context name, and the infrastructure guard), checks 33 results, then deletes everything. `TEST_CNPG=1 TEST_STORAGE_CLASS=<sc> ./test.sh` adds a CNPG hibernation round trip.

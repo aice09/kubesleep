@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0 - 2026-12-17
+
+### Changed
+- Cluster identity is the `kube-system` namespace UID, not the API server URL. Restores from another host or API endpoint now work, and two clusters with the same URL can no longer be mixed up. Folders from 0.2.0 must be restored with `--force`.
+- A repeated `--shutdown` reuses the existing backup instead of refusing, so a half-failed shutdown can simply be run again.
+- The Argo CD warning appears only for apps with automated sync.
+
+### Added
+- Infrastructure namespaces (CSI, CNPG operator, Argo CD, ingress, CNI, CoreDNS...) are refused without `--force`.
+- `--restore NS...` restores namespaces in the order given.
+
+### Fixed
+- A failed `kubectl get` while saving now stops the command instead of writing a partial backup.
+- Works on bash 4.2 (empty arrays under `set -u`).
+- A namespace with no workloads no longer makes `--backup`/`--shutdown` exit silently.
+
+### Known issues
+- CNPG hibernation is not yet tested end to end.
+
 ## 0.2.0 - 2026-12-17
 
 Renamed from k8s-ns-scale to kubesleep.

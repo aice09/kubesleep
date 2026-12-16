@@ -82,8 +82,34 @@ check "--wait left no running pods" "$n" 0
 if [[ ${TEST_CNPG:-0} == 1 ]]; then
   check "CNPG hibernated" "$(get "$A" clusters.postgresql.cnpg.io/pg '{.metadata.annotations.cnpg\.io/hibernation}')" on
 fi
-set +e; "$KS" "$A" --shutdown --activity "$T" --yes >/dev/null 2>&1; rc=$?; set -e
-[[ $rc != 0 ]] && ok "second shutdown refused (backup kept)" || fail "second shutdown overwrote the backup"
+"$KS" "$A" --shutdown --activity "$T" --yes >/dev/null 2>&1 || fail "second shutdown failed"
+grep -q "^Deployment web 2$" "$KUBESLEEP_DIR/activities/$T/"*"/$A.backup" && ok "second shutdown reuses the backup (real counts kept)" || fail "second shutdown overwrote the backup"
+
+# --- another context name for the same cluster (extra context file, no credentials copied) ---
+cur=$(kubectl config current-context)
+cat >"$TMP/extra-context" <<EOF
+apiVersion: v1
+kind: Config
+contexts:
+- name: renamed
+  context:
+    cluster: $(kubectl config view -o jsonpath="{.contexts[?(@.name=='$cur')].context.cluster}")
+    user: $(kubectl config view -o jsonpath="{.contexts[?(@.name=='$cur')].context.user}")
+EOF
+c=$(ls "$KUBESLEEP_DIR/activities/$T")
+out=$(KUBECONFIG=${KUBECONFIG:-$HOME/.kube/config}:$TMP/extra-context "$KS" --status --activity "$T" --context renamed --cluster "$c")
+grep -q " ASLEEP$" <<<"$out" && ok "--context/--cluster reach the same cluster folder" || fail "--context/--cluster"
+KUBECONFIG=${KUBECONFIG:-$HOME/.kube/config}:$TMP/extra-context "$KS" "$B" --backup --activity "$T" --context renamed >/dev/null 2>&1
+[[ -f $KUBESLEEP_DIR/activities/$T/renamed/$B.backup ]] && ok "a new context name gets its own cluster folder" || fail "cluster folder from context name"
+out=$("$KS" --status --activity "$T" --kubeconfig "${KUBECONFIG:-$HOME/.kube/config}" --cluster "$c")
+grep -q " ASLEEP$" <<<"$out" && ok "--kubeconfig" || fail "--kubeconfig"
+
+# --- infrastructure namespaces are refused ---
+kubectl -n "$B" create deployment dns --image=registry.k8s.io/coredns/coredns:v1.11.1 --replicas=0 >/dev/null
+set +e; "$KS" "$B" --backup --activity infra-check >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "infrastructure namespace refused without --force" || fail "infra guard"
+"$KS" "$B" --backup --activity infra-check --force >/dev/null 2>&1 && ok "infrastructure namespace allowed with --force" || fail "infra --force"
+kubectl -n "$B" delete deployment dns >/dev/null
 out=$("$KS" --status --activity "$T"); grep -q " ASLEEP$" <<<"$out" && ok "--status shows ASLEEP" || fail "--status"
 out=$("$KS" --list); grep "$T" <<<"$out" | grep -q "$A $B" && ok "--list shows both namespaces in the activity" || fail "--list"
 
@@ -105,13 +131,12 @@ set +e; KUBESLEEP_DIR=$TMP/state4 "$KS" --import "$TMP/evil.tar.gz" >/dev/null 2
 [[ $rc != 0 ]] && ok "--import rejects paths outside the activity" || fail "--import accepted a bad path"
 
 # --- wrong cluster is refused ---
-c=$(ls "$TMP/state2/activities/$T")
-sed -i 's|^server=.*|server=https://other-cluster:6443|' "$TMP/state2/activities/$T/$c/meta.txt"
-set +e; KUBESLEEP_DIR=$TMP/state2 "$KS" --restore --activity "$T" --yes >/dev/null 2>&1; rc=$?; set -e
-[[ $rc != 0 ]] && ok "restore refused on a different API server" || fail "restore ran on the wrong cluster"
+sed -i 's|^cluster_id=.*|cluster_id=00000000-other-cluster|' "$TMP/state2/activities/$T/$c/meta.txt"
+set +e; KUBESLEEP_DIR=$TMP/state2 "$KS" --restore --activity "$T" --cluster "$c" --yes >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "restore refused on a different cluster ID" || fail "restore ran on the wrong cluster"
 
 # --- restore everything from the pulled copy (no namespace, no activity: newest) ---
-KUBESLEEP_DIR=$TMP/state3 "$KS" --restore --yes --wait
+KUBESLEEP_DIR=$TMP/state3 "$KS" "$A" "$B" --restore --activity "$T" --cluster "$c" --yes --wait
 check "web back to 2"           "$(get "$A" deploy/web '{.spec.replicas}')" 2
 check "idle stays 0"            "$(get "$A" deploy/idle '{.spec.replicas}')" 0
 check "statefulset back to 1"   "$(get "$A" sts/db '{.status.readyReplicas}')" 1
@@ -123,6 +148,6 @@ if [[ ${TEST_CNPG:-0} == 1 ]]; then
   check "CNPG woken up" "$(get "$A" clusters.postgresql.cnpg.io/pg '{.metadata.annotations.cnpg\.io/hibernation}')" ""
   check "CNPG ready"    "$(get "$A" clusters.postgresql.cnpg.io/pg '{.status.readyInstances}')" 1
 fi
-out=$(KUBESLEEP_DIR=$TMP/state3 "$KS" --status); grep -qvE " OK$|^(NAMESPACE|Cluster:|Folder:)" <<<"$out" && fail "--status not all OK after restore" || ok "--status all OK after restore"
+out=$(KUBESLEEP_DIR=$TMP/state3 "$KS" --status --activity "$T" --cluster "$c"); grep -qvE " OK$|^(NAMESPACE|Cluster:|Folder:)" <<<"$out" && fail "--status not all OK after restore" || ok "--status all OK after restore"
 
 echo "PASS ($pass checks)"
