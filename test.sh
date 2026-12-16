@@ -1,8 +1,8 @@
 #!/bin/sh
 # End-to-end check against a real cluster: creates and deletes a scratch namespace.
 set -eu
-NS=k8s-ns-scale-test-$$
-S="$(dirname "$0")/k8s-ns-scale.sh"
+NS=kubesleep-test-$$
+S="$(dirname "$0")/kubesleep.sh"
 F=$(mktemp -u)
 trap 'kubectl delete ns "$NS" --wait=false >/dev/null; rm -f "$F"' EXIT
 

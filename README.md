@@ -1,11 +1,11 @@
-# k8s-ns-scale
+# kubesleep
 
 Shut down one Kubernetes namespace by scaling it to zero, then bring it back exactly as it was.
 
 ```sh
-./k8s-ns-scale.sh <namespace> --backup   [file]   # save state only
-./k8s-ns-scale.sh <namespace> --shutdown [file]   # save state, then scale to 0
-./k8s-ns-scale.sh <namespace> --restore  [file]   # scale up / resume from the file
+./kubesleep.sh <namespace> --backup   [file]   # save state only
+./kubesleep.sh <namespace> --shutdown [file]   # save state, then scale to 0
+./kubesleep.sh <namespace> --restore  [file]   # scale up / resume from the file
 ```
 
 The default file is `./<namespace>-backup.txt`. You need only `kubectl` with access to the namespace.
@@ -31,8 +31,8 @@ CronJob nightly false
 ## Whole cluster
 
 ```sh
-for ns in app1 app2 app3; do ./k8s-ns-scale.sh "$ns" --shutdown "backups/$ns.txt"; done
-for ns in app1 app2 app3; do ./k8s-ns-scale.sh "$ns" --restore  "backups/$ns.txt"; done
+for ns in app1 app2 app3; do ./kubesleep.sh "$ns" --shutdown "backups/$ns.txt"; done
+for ns in app1 app2 app3; do ./kubesleep.sh "$ns" --restore  "backups/$ns.txt"; done
 ```
 
 Leave system namespaces (kube-system, CNI, storage, MetalLB, Argo CD) running.

@@ -5,7 +5,7 @@ set -eu
 
 usage() {
   cat <<'EOF'
-Usage: k8s-ns-scale.sh <namespace> <command> [backup-file]
+Usage: kubesleep.sh <namespace> <command> [backup-file]
 
 Commands:
   --backup     Save replica counts (Deployments, StatefulSets) and suspend
@@ -28,7 +28,7 @@ K="kubectl -n $NS"
 backup() {
   tmp=$FILE.tmp
   {
-    echo "# k8s-ns-scale backup of namespace $NS, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "# kubesleep backup of namespace $NS, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "# kind name value"
     $K get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind} {.metadata.name} {.spec.replicas}{"\n"}{end}'
     # suspend is unset (= false) on most objects
