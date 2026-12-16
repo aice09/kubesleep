@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0 - 2026-12-17
+
+### Added
+- KEDA: ScaledObjects are paused at 0 (`autoscaling.keda.sh/paused-replicas`) and ScaledJobs paused, then restored to their saved annotation.
+- CNPG: Poolers are scaled to 0 instances, and ScheduledBackups are suspended along with Cluster hibernation. The restore waits for `readyInstances`, not the Ready condition.
+- The plan is shown before every shutdown or restore, with a `[y/N]` question (skipped with `--yes`).
+- `--all` and `--exclude` to put every eligible namespace to sleep. System and infrastructure namespaces are skipped.
+- Colours, ✔/✖/⚠ marks, progress while waiting, and a summary with the next command to run. Plain output with `--no-color`, `NO_COLOR=1` or a pipe.
+- `--completion` prints a bash completion script.
+- EXAMPLES.md with real output of every command.
+- `test/sandbox.sh`: the full suite (HPA, KEDA, CNPG, `--all`) inside a throwaway k3s pod.
+
+### Changed
+- Tests moved to `test/e2e.sh`.
+- A re-run of `--shutdown` plans from the live state, so it acts only on what is still awake.
+- KEDA, local-path, NFS, Longhorn, OpenEBS and metrics-server count as infrastructure.
+- The "unknown operator" warning no longer fires for CNPG Pooler Deployments, which kubesleep now handles.
+
+### Known issues
+- The HPA, KEDA and CNPG paths are not yet run end to end: `test/sandbox.sh` needs a privileged pod.
+
 ## 0.3.0 - 2026-12-17
 
 ### Changed

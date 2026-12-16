@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # End-to-end test against the current kubectl cluster. Creates two scratch
 # namespaces (deleted at the end) and uses only temporary directories.
-#   ./test.sh                 basic test (~1 minute)
-#   TEST_CNPG=1 ./test.sh     also hibernates and wakes a 1-instance CNPG cluster
-#                             (needs the CNPG operator and a default-capable StorageClass:
-#                              TEST_STORAGE_CLASS=<name>)
+#   test/e2e.sh                     basic test (~1 minute)
+# Optional parts (test/sandbox.sh turns them all on inside a throwaway k3s):
+#   TEST_HPA=1    a Deployment with a HorizontalPodAutoscaler (needs metrics-server)
+#   TEST_KEDA=1   a KEDA ScaledObject and ScaledJob (needs KEDA)
+#   TEST_CNPG=1   a CNPG Cluster with data, a Pooler and a ScheduledBackup
+#                 (needs the CNPG operator; TEST_STORAGE_CLASS=<name> if no default)
+#   TEST_ALL=1    --all / --exclude in dry-run mode (reads every namespace)
 set -euo pipefail
-KS="$(cd "$(dirname "$0")" && pwd)/kubesleep.sh"
+KS=${KS:-"$(cd "$(dirname "$0")/.." && pwd)/kubesleep.sh"}
 A=kubesleep-test-a-$$ B=kubesleep-test-b-$$ T=test-activity
 TMP=$(mktemp -d)
 export KUBESLEEP_DIR=$TMP/state1
@@ -60,8 +63,69 @@ spec:
 EOF
   kubectl -n "$A" wait clusters.postgresql.cnpg.io/pg --for=condition=Ready --timeout=300s >/dev/null
 fi
+if [[ ${TEST_HPA:-0} == 1 ]]; then
+  kubectl -n "$A" create deployment hpa-app --image=registry.k8s.io/pause:3.10 --replicas=2 >/dev/null
+  kubectl -n "$A" set resources deployment hpa-app --requests=cpu=10m >/dev/null
+  kubectl -n "$A" autoscale deployment hpa-app --min=2 --max=4 --cpu-percent=80 >/dev/null
+fi
+if [[ ${TEST_KEDA:-0} == 1 ]]; then
+  kubectl -n "$A" create deployment keda-app --image=registry.k8s.io/pause:3.10 --replicas=1 >/dev/null
+  kubectl -n "$A" apply -f - >/dev/null <<'EOF'
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: keda-app}
+spec:
+  scaleTargetRef: {name: keda-app}
+  minReplicaCount: 1
+  maxReplicaCount: 3
+  triggers:
+  - type: cron
+    metadata: {timezone: UTC, start: "0 3 * * *", end: "0 4 * * *", desiredReplicas: "3"}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledJob
+metadata: {name: keda-job}
+spec:
+  jobTargetRef:
+    template:
+      spec:
+        restartPolicy: Never
+        containers: [{name: c, image: busybox, command: ["true"]}]
+  triggers:
+  - type: cron
+    metadata: {timezone: UTC, start: "0 3 * * *", end: "0 4 * * *", desiredReplicas: "1"}
+EOF
+  kubectl -n "$A" wait scaledobject/keda-app --for=condition=Ready --timeout=120s >/dev/null
+fi
+if [[ ${TEST_CNPG:-0} == 1 ]]; then
+  kubectl -n "$A" apply -f - >/dev/null <<'EOF'
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata: {name: pg-rw}
+spec:
+  cluster: {name: pg}
+  instances: 1
+  type: rw
+  pgbouncer: {poolMode: session}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata: {name: pg-daily}
+spec:
+  schedule: "0 0 3 * * *"
+  cluster: {name: pg}
+EOF
+  kubectl -n "$A" exec pg-1 -c postgres -- psql -qtAc "create table t(x int); insert into t values (42)" >/dev/null
+  kubectl -n "$A" rollout status deploy/pg-rw --timeout=180s >/dev/null
+fi
 kubectl -n "$A" rollout status deploy/web --timeout=120s >/dev/null
 kubectl -n "$A" rollout status sts/db --timeout=120s >/dev/null
+
+if [[ ${TEST_ALL:-0} == 1 ]]; then
+  out=$("$KS" --all --exclude "$B" --shutdown --activity all-check --dry-run 2>&1)
+  grep -q "▸ $A" <<<"$out" && ! grep -q "▸ $B" <<<"$out" && ok "--all picks namespaces, --exclude leaves one out" || fail "--all/--exclude: $out"
+  grep -q "kube-system" <<<"$out" && fail "--all touched kube-system" || ok "--all skips system namespaces"
+fi
 
 # --- dry run changes nothing ---
 "$KS" "$A" --shutdown --activity "$T" --dry-run >/dev/null 2>&1
@@ -81,6 +145,20 @@ n=$(kubectl -n "$A" get pods --field-selector=status.phase=Running -o name | wc 
 check "--wait left no running pods" "$n" 0
 if [[ ${TEST_CNPG:-0} == 1 ]]; then
   check "CNPG hibernated" "$(get "$A" clusters.postgresql.cnpg.io/pg '{.metadata.annotations.cnpg\.io/hibernation}')" on
+fi
+if [[ ${TEST_HPA:-0} == 1 || ${TEST_KEDA:-0} == 1 ]]; then sleep 40; fi  # give autoscalers time to (not) act
+if [[ ${TEST_HPA:-0} == 1 ]]; then
+  check "HPA did not scale back up" "$(get "$A" deploy/hpa-app '{.spec.replicas}')" 0
+fi
+if [[ ${TEST_KEDA:-0} == 1 ]]; then
+  check "KEDA ScaledObject paused at 0" "$(get "$A" scaledobject/keda-app '{.metadata.annotations.autoscaling\.keda\.sh/paused-replicas}')" 0
+  check "KEDA did not scale back up" "$(get "$A" deploy/keda-app '{.spec.replicas}')" 0
+  check "KEDA ScaledJob paused" "$(get "$A" scaledjob/keda-job '{.metadata.annotations.autoscaling\.keda\.sh/paused}')" true
+fi
+if [[ ${TEST_CNPG:-0} == 1 ]]; then
+  check "CNPG Pooler at 0" "$(get "$A" pooler/pg-rw '{.spec.instances}')" 0
+  check "CNPG ScheduledBackup suspended" "$(get "$A" scheduledbackup/pg-daily '{.spec.suspend}')" true
+  check "CNPG pods gone" "$(kubectl -n "$A" get pods -l cnpg.io/cluster=pg -o name | grep -c pg-1 || true)" 0
 fi
 "$KS" "$A" --shutdown --activity "$T" --yes >/dev/null 2>&1 || fail "second shutdown failed"
 grep -q "^Deployment web 2$" "$KUBESLEEP_DIR/activities/$T/"*"/$A.backup" && ok "second shutdown reuses the backup (real counts kept)" || fail "second shutdown overwrote the backup"
@@ -147,7 +225,18 @@ check "second namespace back"   "$(get "$B" deploy/api '{.spec.replicas}')" 1
 if [[ ${TEST_CNPG:-0} == 1 ]]; then
   check "CNPG woken up" "$(get "$A" clusters.postgresql.cnpg.io/pg '{.metadata.annotations.cnpg\.io/hibernation}')" ""
   check "CNPG ready"    "$(get "$A" clusters.postgresql.cnpg.io/pg '{.status.readyInstances}')" 1
+  check "CNPG data kept" "$(kubectl -n "$A" exec pg-1 -c postgres -- psql -qtAc 'select x from t')" 42
+  check "CNPG Pooler back to 1" "$(get "$A" pooler/pg-rw '{.spec.instances}')" 1
+  check "CNPG ScheduledBackup active" "$(get "$A" scheduledbackup/pg-daily '{.spec.suspend}')" false
 fi
-out=$(KUBESLEEP_DIR=$TMP/state3 "$KS" --status --activity "$T" --cluster "$c"); grep -qvE " OK$|^(NAMESPACE|Cluster:|Folder:)" <<<"$out" && fail "--status not all OK after restore" || ok "--status all OK after restore"
+if [[ ${TEST_HPA:-0} == 1 ]]; then
+  check "HPA app back to 2" "$(get "$A" deploy/hpa-app '{.spec.replicas}')" 2
+fi
+if [[ ${TEST_KEDA:-0} == 1 ]]; then
+  check "KEDA ScaledObject unpaused" "$(get "$A" scaledobject/keda-app '{.metadata.annotations.autoscaling\.keda\.sh/paused-replicas}')" ""
+  check "KEDA ScaledJob unpaused" "$(get "$A" scaledjob/keda-job '{.metadata.annotations.autoscaling\.keda\.sh/paused}')" ""
+  check "KEDA app back to 1" "$(get "$A" deploy/keda-app '{.spec.replicas}')" 1
+fi
+out=$(KUBESLEEP_DIR=$TMP/state3 "$KS" --status --activity "$T" --cluster "$c"); grep -q "all .* objects as saved" <<<"$out" && ok "--status all OK after restore" || fail "--status not all OK after restore: $out"
 
 echo "PASS ($pass checks)"
