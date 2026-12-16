@@ -2,9 +2,9 @@
 {{- $common := list "--cluster" "in-cluster" "--yes" "--no-color" }}
 {{- if .Values.wait }}{{ $common = concat $common (list "--wait" "--timeout" (toString .Values.timeout)) }}{{ end }}
 {{- $common = concat $common .Values.extraArgs }}
-{{- $sleepArgs := concat .Values.namespaces (list "--shutdown" "--activity" "sleep-%Y%m%d-%H%M") $common }}
+{{- $sleepArgs := concat .Values.namespaces (list "--shutdown" "--activity" "sleep-%Y%m%d") $common }}
 {{- if .Values.all }}
-{{- $sleepArgs = concat (list "--all" "--exclude" (join "," (append .Values.exclude .Release.Namespace))) (list "--shutdown" "--activity" "sleep-%Y%m%d-%H%M") $common }}
+{{- $sleepArgs = concat (list "--all" "--exclude" (join "," (append .Values.exclude .Release.Namespace))) (list "--shutdown" "--activity" "sleep-%Y%m%d") $common }}
 {{- end }}
 {{- $wakeArgs := concat .Values.namespaces (list "--restore") $common }}
 {{- range $job := list (dict "name" "sleep" "cfg" .Values.sleep "args" $sleepArgs) (dict "name" "wake" "cfg" .Values.wake "args" $wakeArgs) }}

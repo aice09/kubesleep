@@ -34,7 +34,7 @@ run_job sleep
 echo "ok   sleep job scaled the namespace to zero"
 
 run_job wake
-[[ $(kubectl -n "$APP" get deploy web -o jsonpath='{.spec.readyReplicas}') == 2 ]] || fail "web not back to 2 after the wake job"
+[[ $(kubectl -n "$APP" get deploy web -o jsonpath='{.status.readyReplicas}') == 2 ]] || fail "web not back to 2 after the wake job"
 [[ $(kubectl -n "$APP" get cronjob nightly -o jsonpath='{.spec.suspend}') == false ]] || fail "cronjob not resumed"
 echo "ok   wake job restored the namespace"
 echo "PASS (chart)"

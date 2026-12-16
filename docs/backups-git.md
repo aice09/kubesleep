@@ -26,6 +26,9 @@ Don't use `/tmp`: it is often cleared on reboot, and maintenance usually include
 └── repo/                                  clone of the state repo (--push / --pull)
 ```
 
+!!! warning "What an archive shows"
+    `meta.txt` and `log.txt` hold the API server address, your user and host names, and every kubectl command kubesleep ran. All of it goes into the archive that `--push` sends, so push to a **private** repo. kubesleep creates its files readable by you only (umask 077).
+
 A `.backup` file is plain text, `kind name value` per line:
 
 ```

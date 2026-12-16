@@ -4,13 +4,16 @@
 FROM alpine:3.25
 
 ARG KUBECTL_VERSION=v1.37.4
+# pinned here, not fetched next to the binary, so a changed download fails the build
+ARG KUBECTL_SHA256_amd64=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+ARG KUBECTL_SHA256_arm64=266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871
 ARG TARGETARCH=amd64
 
 RUN apk add --no-cache bash coreutils git openssh-client tar gzip ca-certificates curl \
  && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl" \
- && curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256" \
- && echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c - \
- && chmod 755 /usr/local/bin/kubectl && rm /tmp/kubectl.sha256 \
+ && sum=$(eval echo "\$KUBECTL_SHA256_${TARGETARCH}") && [ -n "$sum" ] \
+ && echo "$sum  /usr/local/bin/kubectl" | sha256sum -c - \
+ && chmod 755 /usr/local/bin/kubectl \
  && apk del curl \
  && adduser -D -u 1000 -h /home/kubesleep kubesleep \
  && install -d -o kubesleep -g kubesleep -m 755 /var/lib/kubesleep

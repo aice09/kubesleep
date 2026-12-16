@@ -50,10 +50,13 @@ Saved clusters live in `$KUBESLEEP_DIR/clusters/NAME.conf`, which is a small tex
   ✔ SSH tunnel via ops@bastion.example.com (127.0.0.1:22393 → 10.0.0.1:6443)
   ✔ logged in as kubernetes-admin · cluster ID 3f1c9a2e-…
   ✔ may list namespaces
-  ✔ may patch deployments.apps
+  ✔ may list pods in every namespace
+  ✔ may update deployments.apps (scale) in every namespace
   ...
 ✔ ready to use
 ```
+
+With NAMESPACE names (`kubesleep shop --check --cluster prod`), the rights are tested in those namespaces instead of everywhere. Use this when your user, or the Helm chart's service account, has RoleBindings in some namespaces only.
 
 Every failing step says what to do next:
 

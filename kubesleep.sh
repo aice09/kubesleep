@@ -2,6 +2,8 @@
 # kubesleep: back up, shut down (scale to zero) and restore Kubernetes namespaces,
 # on one or more clusters. Needs bash 4.2+, kubectl, tar; git only for --push/--pull.
 set -euo pipefail
+# backups, logs and cluster files may hold hostnames and login commands: keep them private
+umask 077
 
 VERSION=0.5.0
 SYSTEM_NS=" kube-system kube-public kube-node-lease "
@@ -36,7 +38,8 @@ Cluster setup (do this once per cluster, then use --cluster NAME everywhere):
   --clusters            List the saved clusters.
   --remove-cluster NAME Forget a saved cluster (its activities stay).
   --check               Test the connection: kubeconfig, network/firewall, SSH tunnel,
-                        login, and the permissions kubesleep needs.
+                        login, and the permissions kubesleep needs (in the NAMESPACEs
+                        given, else in every namespace).
 
 Archive commands (no cluster access):
   --list                List activities, clusters, namespaces and archives.
@@ -47,7 +50,7 @@ Archive commands (no cluster access):
 
 Options:
   --activity NAME       Activity (maintenance session) name; date patterns allowed
-                        (sleep-%Y%m%d-%H%M). Default for --backup and
+                        (sleep-%Y%m%d). Default for --backup and
                         --shutdown: YYYYMMDD-maintenance. Default for --restore/--status:
                         the newest activity of this cluster that has the namespace.
   --all                 With --backup/--shutdown: every namespace that has something to
@@ -189,10 +192,13 @@ safe_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; }
 [[ $ACTIVITY != *%* ]] || ACTIVITY=$(date +"$ACTIVITY")
 [[ -z $ACTIVITY ]] || safe_name "$ACTIVITY" || usage_err "bad --activity name: $ACTIVITY (letters, digits, . _ @ -)"
 [[ -z $CLUSTER ]] || safe_name "$CLUSTER" || usage_err "bad --cluster name: $CLUSTER (letters, digits, . _ @ -)"
-[[ -z $REPO_BRANCH || $REPO_BRANCH =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || usage_err "bad --repo-branch: $REPO_BRANCH"
-[[ -z $REPO_PATH || ( $REPO_PATH =~ ^[A-Za-z0-9._/-]+$ && $REPO_PATH != *..* && $REPO_PATH != /* ) ]] || usage_err "bad --repo-path: $REPO_PATH (a relative folder)"
+valid_branch() { [[ -z $1 || $1 =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; }
+valid_repo_path() { [[ -z $1 || ( $1 =~ ^[A-Za-z0-9._/-]+$ && $1 != *..* && $1 != /* ) ]]; }
+valid_ssh() { [[ -z $1 || $1 =~ ^[A-Za-z0-9._@-]+$ ]]; }
+valid_branch "$REPO_BRANCH" || usage_err "bad --repo-branch: $REPO_BRANCH"
+valid_repo_path "$REPO_PATH" || usage_err "bad --repo-path: $REPO_PATH (a relative folder)"
 [[ -z $NEW_CLUSTER ]] || safe_name "$NEW_CLUSTER" || usage_err "bad cluster name: $NEW_CLUSTER (letters, digits, . _ @ -)"
-[[ -z $SSH_TARGET || $SSH_TARGET =~ ^[A-Za-z0-9._@-]+$ ]] || usage_err "bad --ssh target: $SSH_TARGET (use user@host, or a Host alias from ~/.ssh/config)"
+valid_ssh "$SSH_TARGET" || usage_err "bad --ssh target: $SSH_TARGET (use user@host, or a Host alias from ~/.ssh/config)"
 for ns in ${NAMESPACES[@]+"${NAMESPACES[@]}"}; do
   [[ $ns =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || usage_err "bad namespace name: $ns"
 done
@@ -229,6 +235,8 @@ load_repo_conf() {
     done <"$DIR/repo.conf"
   fi
   REPO=${REPO:-${KUBESLEEP_REPO:-}} REPO_PATH=${REPO_PATH:-archives}
+  valid_branch "$REPO_BRANCH" || die "$DIR/repo.conf: bad branch: $REPO_BRANCH"
+  valid_repo_path "$REPO_PATH" || die "$DIR/repo.conf: bad path: $REPO_PATH (a relative folder)"
 }
 
 confirm() {
@@ -265,7 +273,8 @@ declare -A ASLEEP=(
   [CNPGPooler]=0 [CNPGScheduledBackup]=true [ScaledObject]=0 [ScaledJob]=true
 )
 SHUTDOWN_ORDER="CronJob CNPGScheduledBackup ScaledObject ScaledJob Job Deployment StatefulSet CNPGPooler CNPGCluster"
-RESTORE_ORDER="CNPGCluster CNPGPooler StatefulSet Deployment ScaledObject ScaledJob Job CronJob CNPGScheduledBackup"
+# KEDA objects are unpaused before workloads are scaled: paused-replicas would hold them at 0
+RESTORE_ORDER="CNPGCluster CNPGPooler ScaledObject ScaledJob StatefulSet Deployment Job CronJob CNPGScheduledBackup"
 
 kind_available() { [[ -n ${AVAILABLE[$1]:-} ]]; }
 
@@ -283,6 +292,7 @@ load_cluster_conf() {
       login) [[ -n $LOGIN_CMD ]] || LOGIN_CMD=$val ;;
     esac
   done <"$f"
+  valid_ssh "$SSH_TARGET" || die "$f: bad ssh target: $SSH_TARGET"
   [[ -z $KCFG || -f $KCFG ]] || die "cluster $CLUSTER: kubeconfig $KCFG not found (copy it there, or --add-cluster $CLUSTER --force with the new path)"
 }
 
@@ -331,7 +341,7 @@ open_tunnel() {
     die "SSH tunnel to $SSH_TARGET failed. Check that 'ssh $SSH_TARGET' works from here (keys, ~/.ssh/config,
 firewall to port 22), and that $SSH_TARGET can reach $API_HOST:$API_PORT."
   fi
-  CLEANUP+=("ssh -S '$sock' -O exit '$SSH_TARGET' 2>/dev/null")
+  CLEANUP+=("$(printf 'ssh -S %q -O exit %q' "$sock" "$SSH_TARGET") 2>/dev/null")
   # keep TLS checking: the certificate is for the real API address, not 127.0.0.1
   KC_EXTRA=(--server "https://127.0.0.1:$lport" --tls-server-name "$API_HOST")
   TUNNEL="via $SSH_TARGET (127.0.0.1:$lport → $API_HOST:$API_PORT)"
@@ -353,7 +363,7 @@ connect() {
   if ! out=$(kc get namespace kube-system -o jsonpath='{.metadata.uid}' 2>&1 </dev/null); then
     if [[ -n $LOGIN_CMD && $(diagnose "$out") == Login* ]]; then
       info "Login expired; running: $LOGIN_CMD"
-      bash -c "$LOGIN_CMD" </dev/tty || die "login command failed: $LOGIN_CMD"
+      bash -c "$LOGIN_CMD" || die "login command failed: $LOGIN_CMD"
       out=$(kc get namespace kube-system -o jsonpath='{.metadata.uid}' 2>&1 </dev/null) || die "cannot reach cluster ${CLUSTER:-$ctx} ($SERVER):
 $(diagnose "$out")"
     else
@@ -420,10 +430,36 @@ snapshot() {
   done
 }
 
-live_value() { # kind name -> value, or "missing"
+live_value() { # kind name -> value, "missing" (not found) or "error" (could not read)
   local v
-  v=$(kc -n "$NS" get "${RES[$1]}" "$2" -o jsonpath="${FIELD[$1]}" 2>/dev/null) || { echo missing; return; }
+  v=$(kc -n "$NS" get "${RES[$1]}" "$2" --ignore-not-found -o jsonpath="{.metadata.name}{\" \"}${FIELD[$1]}" 2>/dev/null) || { echo error; return; }
+  [[ -n $v ]] || { echo missing; return; }
+  v=${v#"$2"}; v=${v# }
   echo "${v:-${UNSET[$1]}}"
+}
+
+# A backup file can come from another machine (--import, --pull): check every line before use.
+check_backup() { # file
+  local kind name value extra
+  while read -r kind name value extra; do
+    [[ -z $kind || $kind == \#* ]] && continue
+    [[ -n ${RES[$kind]:-} ]] || die "$1: kind $kind is unknown to this kubesleep (made by a newer version?)"
+    if ! [[ $name =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ && -z $extra ]] || ! valid_value "$kind" "$value"; then
+      die "$1: bad line: $kind $name $value $extra"
+    fi
+  done <"$1"
+}
+
+# True when a snapshot has objects and every one is at its sleep value.
+all_asleep() { # snapshot-text
+  local kind name value n=0
+  while read -r kind name value; do
+    # a finished Job is never suspended, and is not "awake" either
+    [[ -z $kind || $kind == \#* || $kind == Job ]] && continue
+    [[ $value == "${ASLEEP[$kind]}" ]] || return 1
+    n=$((n + 1))
+  done <<<"$1"
+  ((n > 0))
 }
 
 # Set one object to a value. Returns kubectl's error text on failure.
@@ -480,6 +516,7 @@ plan_shutdown() { # file
       # compare with the live state, so a re-run only does what is still awake
       live=$(live_value "$k" "$name")
       [[ $live == "${ASLEEP[$k]}" || $live == missing ]] && continue
+      [[ $live == error ]] && { echo "$k $name error ${ASLEEP[$k]}"; continue; }
       if [[ $k == Job ]]; then
         # finished Jobs have nothing to stop
         active=$(kc -n "$NS" get jobs.batch "$name" -o jsonpath='{.status.active}' 2>/dev/null || true)
@@ -514,6 +551,7 @@ run_plan() { # plan-text
   local kind name from to err
   [[ -n $1 ]] || return 0
   while read -r kind name from to; do
+    if [[ $from == error ]]; then failline "$kind/$name: could not read it (connection or permission?)"; FAILED=$((FAILED + 1)); continue; fi
     if [[ $from == missing ]]; then
       if [[ $kind == Job ]]; then info "  - Job/$name: no longer exists (skipped)"; continue; fi
       failline "$kind/$name: not found in the cluster"; FAILED=$((FAILED + 1)); continue
@@ -548,18 +586,18 @@ preflight() {
       warn "$ns: managed by Argo CD app $app; could not read its sync policy. If it auto-syncs with self-heal, pause it first."
     fi
   done
-  out=$(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.labels.kustomize\.toolkit\.fluxcd\.io/name}{.metadata.labels.helm\.toolkit\.fluxcd\.io/name}{"\n"}{end}' | awk 'NF==2 {print "    " $1 "  (Flux: " $2 ")"}')
+  out=$(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.labels.kustomize\.toolkit\.fluxcd\.io/name}{.metadata.labels.helm\.toolkit\.fluxcd\.io/name}{"\n"}{end}' | awk 'NF==2 {print "    " $1 "  (Flux: " $2 ")"}') || die "cannot read $ns (permission?)"
   [[ -z $out ]] || warn "$ns: managed by Flux. Suspend the Kustomization/HelmRelease first or it may scale back up:
 $out"
   # CNPG Poolers own their Deployment; kubesleep scales the Pooler itself
-  out=$(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.ownerReferences[0].kind}{"\n"}{end}' | awk 'NF==2 && $2 != "Pooler" {print "    " $1 "  (owner: " $2 ")"}')
+  out=$(kc -n "$ns" get deployments,statefulsets -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.ownerReferences[0].kind}{"\n"}{end}' | awk 'NF==2 && $2 != "Pooler" {print "    " $1 "  (owner: " $2 ")"}') || die "cannot read $ns (permission?)"
   [[ -z $out ]] || warn "$ns: owned by an operator kubesleep does not know, which may undo the scale:
 $out"
   out=$(kc -n "$ns" get pods --field-selector=status.phase=Running -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.ownerReferences[0].kind}{"\n"}{end}' \
-    | awk '$2 !~ /^(ReplicaSet|StatefulSet|Job|DaemonSet|Node|Cluster)$/ {print "    pod/" $1 "  (owner: " ($2 == "" ? "none" : $2) ")"}')
+    | awk '$2 !~ /^(ReplicaSet|StatefulSet|Job|DaemonSet|Node|Cluster)$/ {print "    pod/" $1 "  (owner: " ($2 == "" ? "none" : $2) ")"}') || die "cannot read $ns (permission?)"
   [[ -z $out ]] || warn "$ns: pods kubesleep cannot stop (they keep running):
 $out"
-  out=$(kc -n "$ns" get jobs -o jsonpath='{range .items[*]}{.metadata.name} {.status.active}{"\n"}{end}' | awk '$2>0 {print "    job/" $1}')
+  out=$(kc -n "$ns" get jobs -o jsonpath='{range .items[*]}{.metadata.name} {.status.active}{"\n"}{end}' | awk '$2>0 {print "    job/" $1}') || die "cannot read $ns (permission?)"
   [[ -z $out ]] || warn "$ns: running Jobs will be suspended; their pods stop and the Job starts over on restore. Better: let them finish first.
 $out"
 }
@@ -567,10 +605,11 @@ $out"
 # ---------- waiting ----------
 
 wait_down() {
-  local end=$((SECONDS + TIMEOUT)) n
+  local end=$((SECONDS + TIMEOUT)) n out
   while :; do
-    n=$(kc -n "$NS" get pods --field-selector=status.phase!=Succeeded,status.phase!=Failed \
-          -o jsonpath='{range .items[*]}{.metadata.ownerReferences[0].kind}{"\n"}{end}' | grep -cE '^(ReplicaSet|StatefulSet|Cluster)$' || true)
+    out=$(kc -n "$NS" get pods --field-selector=status.phase!=Succeeded,status.phase!=Failed \
+          -o jsonpath='{range .items[*]}{.metadata.ownerReferences[0].kind}{"\n"}{end}') || { warn "$NS: could not list pods"; return 1; }
+    n=$(grep -cE '^(ReplicaSet|StatefulSet|Cluster)$' <<<"$out" || true)
     if ((n == 0)); then
       [[ -t 1 ]] && printf '\r\e[K'
       okline "all pods stopped"; return 0
@@ -614,15 +653,16 @@ wait_plan_ready() { # file: wait for everything that has replicas, in restore or
 # ---------- commands ----------
 
 pick_all_namespaces() {
-  local ns infra ex=",${EXCLUDE},"
+  local ns infra snap ex=",${EXCLUDE},"
   info "Looking for namespaces to put to sleep…"
   for ns in $(kc get namespaces -o jsonpath='{.items[*].metadata.name}'); do
     [[ $SYSTEM_NS == *" $ns "* ]] && continue
     if [[ $ex == *",$ns,"* ]]; then info "  - $ns: excluded"; continue; fi
-    infra=$(infra_of "$ns")
+    infra=$(infra_of "$ns") || { warn "$ns: cannot read it, skipped"; continue; }
     if [[ -n $infra ]]; then info "  - $ns: infrastructure ($infra), skipped"; continue; fi
     NS=$ns
-    [[ $(snapshot "$ns" | grep -vc '^#') -gt 0 ]] || continue
+    snap=$(snapshot "$ns") || { warn "$ns: could not read its state, skipped"; continue; }
+    [[ $(grep -vc '^#' <<<"$snap") -gt 0 ]] || continue
     NAMESPACES+=("$ns")
   done
   ((${#NAMESPACES[@]})) || die "no namespaces with anything to put to sleep"
@@ -652,7 +692,7 @@ cmd_cluster() {
     ((${#NAMESPACES[@]})) || die "no namespaces saved in $CDIR"
   fi
 
-  local f infra
+  local f infra fresh added
   declare -A SNAP=() PLAN=()
   CHANGED=0 FAILED=0
   # read and validate everything before changing anything
@@ -662,7 +702,7 @@ cmd_cluster() {
       backup|shutdown)
         kc get namespace "$NS" >/dev/null 2>&1 || die "namespace $NS not found on $CLUSTER"
         [[ $SYSTEM_NS != *" $NS "* ]] || ((FORCE)) || die "$NS is a system namespace; use --force if you really mean it"
-        infra=$(infra_of "$NS")
+        infra=$(infra_of "$NS") || die "cannot read workloads in $NS (permission?)"
         if [[ -n $infra ]]; then
           ((FORCE)) || die "$NS runs cluster infrastructure ($infra). Sleeping it can break storage, networking,
 operators or the restore itself. Leave it running, or pass --force if you are sure."
@@ -671,15 +711,23 @@ operators or the restore itself. Leave it running, or pass --force if you are su
         if [[ -e $f && $CMD == backup ]] && ! ((FORCE)); then die "$f already exists; use --force to overwrite"; fi
         if [[ $CMD == shutdown && -f $f ]]; then
           # a re-run (e.g. after a half-failed shutdown) must keep the first, real counts
+          check_backup "$f"
           SNAP[$NS]=$(cat "$f")
+          fresh=$(snapshot "$NS") || die "could not read the state of $NS; nothing changed"
+          added=$(comm -13 <(awk '!/^#/ && NF {print $1 "/" $2}' "$f" | sort) <(awk '!/^#/ && NF {print $1 "/" $2}' <<<"$fresh" | sort))
+          [[ -z $added ]] || warn "$NS: created after the first shutdown, not in the backup, left as they are:
+$(sed 's/^/    /' <<<"$added")"
         else
           SNAP[$NS]=$(snapshot "$NS") || die "could not read the state of $NS; nothing changed"
+          if all_asleep "${SNAP[$NS]}"; then
+            if [[ $CMD == backup ]]; then warn "$NS looks asleep already: this backup saves the sleeping state"
+            elif ! ((FORCE)); then die "$NS is already asleep. A new backup would save the sleeping state, and --restore would keep it asleep.
+Wake it from the activity that put it to sleep (see --list), or pass --force to save it anyway."; fi
+          fi
         fi
         preflight "$NS" ;;
       *) [[ -f $f ]] || die "no backup for $NS in $CDIR"
-         local bad
-         bad=$(awk '!/^#/ && NF {print $1}' "$f" | sort -u | while read -r k; do [[ -n ${RES[$k]:-} ]] || echo "$k"; done)
-         [[ -z $bad ]] || die "$f has kinds this kubesleep does not know: $bad (made by a newer version?)" ;;
+         check_backup "$f" ;;
     esac
   done
 
@@ -688,12 +736,13 @@ operators or the restore itself. Leave it running, or pass --force if you are su
       write_meta
       for NS in "${NAMESPACES[@]}"; do
         if ((DRY)); then head1 "$NS"; { grep -v '^#' <<<"${SNAP[$NS]}" || info "(nothing to save)"; } | sed 's/^/  /'; continue; fi
-        printf '%s\n' "${SNAP[$NS]}" >"$CDIR/$NS.backup.tmp" && mv "$CDIR/$NS.backup.tmp" "$CDIR/$NS.backup"
+        { printf '%s\n' "${SNAP[$NS]}" >"$CDIR/$NS.backup.tmp" && mv "$CDIR/$NS.backup.tmp" "$CDIR/$NS.backup"; } \
+          || die "could not write $CDIR/$NS.backup (disk full or read-only?); $NS was not changed"
         okline "$NS: $(grep -vc '^#' "$CDIR/$NS.backup") objects saved"
       done ;;
     shutdown)
       local tmp total=0 n
-      tmp=$(mktemp); CLEANUP+=("rm -f '$tmp'")
+      tmp=$(mktemp); CLEANUP+=("rm -f $(printf %q "$tmp")")
       for NS in "${NAMESPACES[@]}"; do
         printf '%s\n' "${SNAP[$NS]}" >"$tmp"
         PLAN[$NS]=$(plan_shutdown "$tmp")
@@ -712,7 +761,8 @@ operators or the restore itself. Leave it running, or pass --force if you are su
         if [[ -f $CDIR/$NS.backup ]]; then
           okline "using the saved backup: $CDIR/$NS.backup"
         else
-          printf '%s\n' "${SNAP[$NS]}" >"$CDIR/$NS.backup.tmp" && mv "$CDIR/$NS.backup.tmp" "$CDIR/$NS.backup"
+          { printf '%s\n' "${SNAP[$NS]}" >"$CDIR/$NS.backup.tmp" && mv "$CDIR/$NS.backup.tmp" "$CDIR/$NS.backup"; } \
+          || die "could not write $CDIR/$NS.backup (disk full or read-only?); $NS was not changed"
           okline "backup saved: $CDIR/$NS.backup"
         fi
         [[ -n ${PLAN[$NS]} ]] || info "  nothing to change: already asleep"
@@ -753,6 +803,7 @@ operators or the restore itself. Leave it running, or pass --force if you are su
           live=$(live_value "$kind" "$name")
           if [[ $live == "$value" ]]; then state=OK col=$C_GRN; ok=$((ok + 1))
           elif [[ $live == missing ]]; then state=MISSING col=$C_RED; bad=$((bad + 1))
+          elif [[ $live == error ]]; then state=ERROR col=$C_RED; bad=$((bad + 1))
           elif [[ $live == "${ASLEEP[$kind]}" ]]; then state=ASLEEP col=$C_YEL; bad=$((bad + 1))
           else state=DIFFERENT col=$C_RED; bad=$((bad + 1)); fi
           printf '%-16s %-20s %-30s %-12s %-12s %s\n' "$NS" "$kind" "$name" "$(pretty "$kind" "$value")" "$(pretty "$kind" "$live")" "$col$state$C_0"
@@ -786,13 +837,14 @@ need_activity() { [[ -n $ACTIVITY ]] || usage_err "--$CMD needs --activity NAME"
 cmd_tar() {
   [[ -d $ACT_ROOT/$ACTIVITY ]] || die "no activity $ACTIVITY in $ACT_ROOT"
   mkdir -p "$ARCH"
-  tar -C "$ACT_ROOT" -czf "$ARCH/$ACTIVITY.tar.gz.tmp" "$ACTIVITY" && mv "$ARCH/$ACTIVITY.tar.gz.tmp" "$ARCH/$ACTIVITY.tar.gz"
+{ tar -C "$ACT_ROOT" -czf "$ARCH/$ACTIVITY.tar.gz.tmp" "$ACTIVITY" && mv "$ARCH/$ACTIVITY.tar.gz.tmp" "$ARCH/$ACTIVITY.tar.gz"; } \
+    || die "could not write $ARCH/$ACTIVITY.tar.gz"
   okline "archive: $ARCH/$ACTIVITY.tar.gz"
 }
 
 # Archives come from other machines: accept only one safe top folder with plain files.
 cmd_import() {
-  local file=$1 list top
+  local file=$1 list vlist top
   [[ -f $file ]] || die "file not found: $file"
   list=$(tar -tzf "$file") || die "not a .tar.gz archive: $file"
   top=${list%%/*}
@@ -800,7 +852,8 @@ cmd_import() {
   if grep -qvE "^$top(/[A-Za-z0-9._@-]+)*/?$" <<<"$list" || grep -qE '(^|/)\.\.?(/|$)' <<<"$list"; then
     die "archive has unexpected paths; refusing to unpack"
   fi
-  tar -tvzf "$file" | grep -q '^[^-d]' && die "archive contains links or special files; refusing to unpack"
+  vlist=$(tar -tvzf "$file") || die "not a .tar.gz archive: $file"
+  ! grep -q '^[^-d]' <<<"$vlist" || die "archive contains links or special files; refusing to unpack"
   if [[ -e $ACT_ROOT/$top ]] && ! ((FORCE)); then die "activity $top already exists in $ACT_ROOT; use --force to overwrite"; fi
   mkdir -p "$ACT_ROOT"
   tar -C "$ACT_ROOT" --no-same-owner --no-same-permissions -xzf "$file"
@@ -826,7 +879,7 @@ repo_sync() {
     else
       git -C "$r" checkout -q -B "$REPO_BRANCH"   # new branch, created on push
     fi
-  elif git -C "$r" ls-remote --heads origin | grep -q .; then
+  elif [[ -n $(git -C "$r" ls-remote --heads origin) ]]; then
     git -C "$r" pull -q --rebase
   fi
 }
@@ -937,13 +990,22 @@ cmd_check() {
   declare -gA AVAILABLE=()
   local apis k; apis=$(kc api-resources -o name 2>/dev/null || true)
   for k in "${!RES[@]}"; do grep -qx "${RES[$k]}" <<<"$apis" && AVAILABLE[$k]=1 || true; done
-  for what in "list namespaces" "list pods" "patch deployments.apps" "update deployments.apps --subresource=scale" \
-              "patch statefulsets.apps" "update statefulsets.apps --subresource=scale" "patch cronjobs.batch" "patch jobs.batch" \
-              ${AVAILABLE[CNPGCluster]:+"patch clusters.postgresql.cnpg.io" "patch poolers.postgresql.cnpg.io" "patch scheduledbackups.postgresql.cnpg.io"} \
-              ${AVAILABLE[ScaledObject]:+"patch scaledobjects.keda.sh" "patch scaledjobs.keda.sh"}; do
-    # shellcheck disable=SC2086
-    if r=$(kc auth can-i $what -A 2>/dev/null) && [[ $r == yes* ]]; then okline "may ${what/ --subresource=scale/ (scale)}"
-    else failline "may not ${what/ --subresource=scale/ (scale)}"; bad=1; fi
+  if r=$(kc auth can-i list namespaces 2>/dev/null) && [[ $r == yes* ]]; then okline "may list namespaces"
+  else failline "may not list namespaces"; bad=1; fi
+  # rights may be per namespace (RoleBindings): test in the namespaces given, else everywhere
+  local scope where scopes=(-A)
+  ((${#NAMESPACES[@]})) && scopes=("${NAMESPACES[@]}")
+  for scope in "${scopes[@]}"; do
+    for what in "list pods" "watch deployments.apps" "update deployments.apps --subresource=scale" \
+                "watch statefulsets.apps" "update statefulsets.apps --subresource=scale" "patch cronjobs.batch" "patch jobs.batch" \
+                ${AVAILABLE[CNPGCluster]:+"patch clusters.postgresql.cnpg.io" "watch clusters.postgresql.cnpg.io" "patch poolers.postgresql.cnpg.io" "patch scheduledbackups.postgresql.cnpg.io"} \
+                ${AVAILABLE[ScaledObject]:+"patch scaledobjects.keda.sh" "patch scaledjobs.keda.sh"}; do
+      # shellcheck disable=SC2086
+      if [[ $scope == -A ]]; then r=$(kc auth can-i $what -A 2>/dev/null) || true; else r=$(kc auth can-i $what -n "$scope" 2>/dev/null) || true; fi
+      where="in $scope"; [[ $scope != -A ]] || where="in every namespace"
+      if [[ $r == yes* ]]; then okline "may ${what/ --subresource=scale/ (scale)} $where"
+      else failline "may not ${what/ --subresource=scale/ (scale)} $where"; bad=1; fi
+    done
   done
   if ((bad)); then echo "${C_YEL}⚠ some permissions are missing: kubesleep will fail on those objects${C_0}"; return 1; fi
   echo "${C_GRN}${C_B}✔ ready to use${C_0}"

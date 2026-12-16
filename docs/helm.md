@@ -2,7 +2,7 @@
 
 The Helm chart runs kubesleep **inside the cluster** as two CronJobs:
 
-- **sleep:** puts the namespaces to sleep, saving the state in a new activity, `sleep-YYYYMMDD-HHMM`
+- **sleep:** puts the namespaces to sleep, saving the state in the activity `sleep-YYYYMMDD` (one per day, so a retried job reuses the first backup instead of saving half-asleep counts)
 - **wake:** restores the newest activity
 
 The backups are kept on a PVC, so wake-up uses exactly what the sleep saved.
@@ -41,18 +41,20 @@ kubectl -n kubesleep create job --from=cronjob/kubesleep-wake wake-now
 
 ## Permissions
 
-The chart creates a ClusterRole with only what kubesleep reads and changes. It never creates or deletes objects.
+kubesleep never creates or deletes objects. The chart gives it two sets of rights:
+
+- **Everywhere (read only):** `get` and `list` on namespaces, for the cluster ID and `all: true`, and on Argo CD Applications, for the auto-sync warning.
+- **In the listed `namespaces` only:** the rights below, bound with one RoleBinding per namespace. With `all: true`, one ClusterRoleBinding gives them in every namespace.
 
 | API group | Resources | Verbs |
 |-----------|-----------|-------|
-| core | namespaces, pods | get, list |
-| apps | deployments, statefulsets | get, list, patch |
-| apps | deployments/scale, statefulsets/scale | get, update, patch |
+| core | pods | get, list |
+| apps | deployments, statefulsets | get, list, watch (`--wait`) |
 | apps | daemonsets | list (infrastructure check) |
+| apps | deployments/scale, statefulsets/scale | get, update, patch |
 | batch | cronjobs, jobs | get, list, patch |
-| postgresql.cnpg.io | clusters, poolers, scheduledbackups | get, list, patch |
+| postgresql.cnpg.io | clusters, poolers, scheduledbackups | get, list, watch, patch |
 | keda.sh | scaledobjects, scaledjobs | get, list, patch |
-| argoproj.io | applications | get, list (warning check) |
 
 The same list is what a human user of the script needs. `kubesleep --check` tests it.
 

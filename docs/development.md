@@ -9,7 +9,7 @@
 | `Dockerfile` | Image: Alpine, kubectl (checksum-verified), git, ssh; runs as uid 1000 |
 | `test/e2e.sh` | End-to-end test against the current cluster |
 | `test/chart.sh` | Helm chart test on kind |
-| `test/sandbox.sh` | Full test inside a throwaway k3s pod on an existing cluster |
+| `test/sandbox.sh` | Full test inside a throwaway k3s pod on an existing cluster. **Runs a privileged pod in your current kube context:** use a test cluster only |
 | `docs/`, `mkdocs.yml` | This site |
 
 ## Tests

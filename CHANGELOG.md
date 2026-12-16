@@ -9,13 +9,32 @@
 - `--login CMD` runs when the cluster refuses an expired login, then retries.
 - Connection errors are explained: network or firewall, login, TLS, permissions.
 - Git options: `--repo-branch`, `--repo-path`, and `--set-repo` to save a default repo. Works with any Git server over SSH or HTTPS.
-- `--activity` accepts date patterns (`sleep-%Y%m%d-%H%M`).
+- `--activity` accepts date patterns (`sleep-%Y%m%d`).
 - In-cluster mode, using the pod's service account.
 - Docker image (Alpine, kubectl checked by SHA-256, non-root) and a Helm chart that sleeps and wakes namespaces on a schedule, with least-privilege RBAC.
 - Documentation site (MkDocs) on GitHub Pages, and SECURITY.md.
 - CI: shellcheck, helm lint, mkdocs, Trivy (repo, Dockerfile, chart, secrets, image), CodeQL for workflows, and an end-to-end test on kind with CNPG, KEDA, metrics-server and the Helm chart. Dependabot for actions, the base image and docs tools. Release workflow publishes the image and chart to ghcr.io.
 
+### Security
+- Backup files from `--import` or `--pull` are checked line by line: a known kind, a valid Kubernetes name, a valid value. A name such as `--server=...` could become a kubectl option.
+- `--import` refused links only in small archives; a big archive with a link listed first got through. Fixed.
+- Saved cluster and repo settings are checked like the command-line options (SSH target, branch, path).
+- Files are created readable by the owner only (umask 077). `meta.txt` and `log.txt` hold host and user names: push them to a private repo.
+- Docker: the kubectl SHA-256 is pinned in the Dockerfile, not downloaded next to the binary.
+- Helm chart: workload rights are bound per namespace (RoleBinding) unless `all: true`. Deployment and StatefulSet `patch` dropped (only `/scale` is changed). `watch` added for `--wait`.
+
 ### Fixed
+- A shutdown into a new activity of a namespace that was already asleep saved the zeros, so the next `--restore` kept it asleep. It is now refused (use `--force` to save it anyway).
+- The Helm sleep job used one activity per minute, so a retry saved half-asleep counts. It now uses one per day (`sleep-YYYYMMDD`) and a retry reuses the first backup.
+- A kubectl error (network, permission) while reading an object was taken as "not found" and the object was skipped silently. It now counts as a failure.
+- `--wait` reported "all pods stopped" when listing the pods failed.
+- A failed write of a backup or archive (disk full, read-only) was not noticed before workloads were scaled.
+- Permission errors in the pre-flight checks ended kubesleep with no message of its own.
+- `--all` skipped a namespace silently when its state could not be read; it now warns.
+- A re-run of a shutdown warns about objects created after the first run (they are not in the backup).
+- KEDA objects are unpaused before workloads are scaled on restore, so `paused-replicas` no longer holds them at 0.
+- `--check` tests the rights in the NAMESPACEs given (RoleBindings), and tests `watch` and `scale` instead of `patch`.
+- The `--login` retry failed when there was no terminal (`/dev/tty`).
 - kubectl could stop and ask for a username and password when a kubeconfig had no credentials. kubesleep now reports it as a login problem.
 - `--backup --dry-run` of a namespace with nothing to save exited with an error.
 

@@ -291,6 +291,159 @@ Try 'kubesleep --help'.
 
 Exit code: 2
 
+## 17. Add a cluster (`--add-cluster`)
+
+Save a kubeconfig path and context under a short name. Only the path is saved, never the credentials. The check runs right after.
+
+```console
+$ kubesleep --add-cluster homelab --kubeconfig /home/me/.kube/config
+  ✔ saved cluster homelab: context kubernetes-admin@cluster.local, kubeconfig /home/me/.kube/config
+
+▸ Checking cluster homelab
+  ✔ kubectl v1.36.4
+  ✔ kubeconfig /home/me/.kube/config · context kubernetes-admin@cluster.local
+  ✔ API server reachable: 10.0.0.1:6443
+  ✔ logged in as kubernetes-admin · cluster ID 3f1c9a2e-7b41-4c8a-9e2d-5a6b7c8d9e0f
+  ✔ may list namespaces
+  ✔ may list pods in every namespace
+  ✔ may watch deployments.apps in every namespace
+  ✔ may update deployments.apps (scale) in every namespace
+  ✔ may watch statefulsets.apps in every namespace
+  ✔ may update statefulsets.apps (scale) in every namespace
+  ✔ may patch cronjobs.batch in every namespace
+  ✔ may patch jobs.batch in every namespace
+  ✔ may patch clusters.postgresql.cnpg.io in every namespace
+  ✔ may watch clusters.postgresql.cnpg.io in every namespace
+  ✔ may patch poolers.postgresql.cnpg.io in every namespace
+  ✔ may patch scheduledbackups.postgresql.cnpg.io in every namespace
+✔ ready to use
+
+Use it with: kubesleep NAMESPACE --shutdown --cluster homelab
+```
+
+## 18. A cluster you reach through SSH (`--ssh`)
+
+The API server is only reachable from a jump host (another region, a private network). kubesleep opens an SSH tunnel for each run and closes it afterwards. TLS is still checked against the real API address.
+
+```console
+$ kubesleep --add-cluster edge --kubeconfig /home/me/.kube/config --ssh me@bastion
+  ✔ saved cluster edge: context kubernetes-admin@cluster.local, kubeconfig /home/me/.kube/config, via ssh me@bastion
+
+▸ Checking cluster edge
+  ✔ kubectl v1.36.4
+  ✔ kubeconfig /home/me/.kube/config · context kubernetes-admin@cluster.local
+  ✔ SSH tunnel via me@bastion (127.0.0.1:29728 → 10.0.0.1:6443)
+  ✔ logged in as kubernetes-admin · cluster ID 3f1c9a2e-7b41-4c8a-9e2d-5a6b7c8d9e0f
+  ✔ may list namespaces
+  ✔ may list pods in every namespace
+  ✔ may watch deployments.apps in every namespace
+  ✔ may update deployments.apps (scale) in every namespace
+  ✔ may watch statefulsets.apps in every namespace
+  ✔ may update statefulsets.apps (scale) in every namespace
+  ✔ may patch cronjobs.batch in every namespace
+  ✔ may patch jobs.batch in every namespace
+  ✔ may patch clusters.postgresql.cnpg.io in every namespace
+  ✔ may watch clusters.postgresql.cnpg.io in every namespace
+  ✔ may patch poolers.postgresql.cnpg.io in every namespace
+  ✔ may patch scheduledbackups.postgresql.cnpg.io in every namespace
+✔ ready to use
+
+Use it with: kubesleep NAMESPACE --shutdown --cluster edge
+```
+
+## 19. Saved clusters (`--clusters`)
+
+
+```console
+$ kubesleep --clusters
+NAME             CONTEXT                            SSH                    KUBECONFIG                           LOGIN
+edge             kubernetes-admin@cluster.local     me@bastion        /home/me/.kube/config               -
+homelab          kubernetes-admin@cluster.local     -                      /home/me/.kube/config               -
+```
+
+## 20. Check the rights in one namespace
+
+With NAMESPACE names, `--check` tests the rights there. This is what a user or service account with RoleBindings (like the Helm chart) has.
+
+```console
+$ kubesleep kube-public --check --cluster homelab
+▸ Checking cluster homelab
+  ✔ kubectl v1.36.4
+  ✔ kubeconfig /home/me/.kube/config · context kubernetes-admin@cluster.local
+  ✔ API server reachable: 10.0.0.1:6443
+  ✔ logged in as kubernetes-admin · cluster ID 3f1c9a2e-7b41-4c8a-9e2d-5a6b7c8d9e0f
+  ✔ may list namespaces
+  ✔ may list pods in kube-public
+  ✔ may watch deployments.apps in kube-public
+  ✔ may update deployments.apps (scale) in kube-public
+  ✔ may watch statefulsets.apps in kube-public
+  ✔ may update statefulsets.apps (scale) in kube-public
+  ✔ may patch cronjobs.batch in kube-public
+  ✔ may patch jobs.batch in kube-public
+  ✔ may patch clusters.postgresql.cnpg.io in kube-public
+  ✔ may watch clusters.postgresql.cnpg.io in kube-public
+  ✔ may patch poolers.postgresql.cnpg.io in kube-public
+  ✔ may patch scheduledbackups.postgresql.cnpg.io in kube-public
+✔ ready to use
+```
+
+## 21. The API server cannot be reached
+
+
+```console
+$ kubesleep --check --kubeconfig ./far-region.yaml
+▸ Checking cluster (current context)
+  ✔ kubectl v1.36.4
+  ✔ kubeconfig ./far-region.yaml · context far
+  ✖ cannot open TCP 10.9.0.1:6443 from here (firewall, VPN, other region?)
+    open the port from this machine, or use --ssh user@jump-host, or run kubesleep next to the cluster
+```
+
+Exit code: 1
+
+## 22. The login has expired
+
+
+```console
+$ kubesleep --check --kubeconfig ./expired.yaml
+▸ Checking cluster (current context)
+  ✔ kubectl v1.36.4
+  ✔ kubeconfig ./expired.yaml · context real-nologin
+  ✔ API server reachable: 10.0.0.1:6443
+  ✖ Login problem: the credentials in the kubeconfig were refused or have expired.
+Log in again (e.g. aws sso login / gcloud auth login / az login / kubelogin), or save a login
+command for this cluster: kubesleep --add-cluster NAME ... --login "<command>"
+```
+
+Exit code: 1
+
+## 23. A login command that runs first (`--login`)
+
+When the API refuses the credentials, kubesleep runs the login command once and tries again. Here the command (a stand-in `echo`) does not fix the login, so it stops:
+
+```console
+$ kubesleep kube-public --status --kubeconfig ./expired.yaml --login "echo renewing the login..."
+Login expired; running: echo renewing the login...
+renewing the login...
+✖ kubesleep: cannot reach cluster real-nologin (https://10.0.0.1:6443):
+Login problem: the credentials in the kubeconfig were refused or have expired. The login command 'echo renewing the login...' did not fix it.
+Log in again (e.g. aws sso login / gcloud auth login / az login / kubelogin), or save a login
+command for this cluster: kubesleep --add-cluster NAME ... --login "<command>"
+```
+
+Exit code: 1
+
+## 24. In Docker
+
+```console
+$ docker run --rm ghcr.io/aice09/kubesleep:0.5.0 --version
+kubesleep 0.5.0
+$ docker run --rm --network host -v ~/.kube:/home/kubesleep/.kube:ro \
+    -v kubesleep:/var/lib/kubesleep ghcr.io/aice09/kubesleep:0.5.0 shop --check
+```
+
+The output is the same as in example 20. Mount a volume at `/var/lib/kubesleep`, or the backups are lost when the container exits.
+
 ## More
 
 ```sh

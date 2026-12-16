@@ -162,6 +162,9 @@ if [[ ${TEST_CNPG:-0} == 1 ]]; then
 fi
 "$KS" "$A" --shutdown --activity "$T" --yes >/dev/null 2>&1 || fail "second shutdown failed"
 grep -q "^Deployment web 2$" "$KUBESLEEP_DIR/activities/$T/"*"/$A.backup" && ok "second shutdown reuses the backup (real counts kept)" || fail "second shutdown overwrote the backup"
+if out=$("$KS" "$A" --shutdown --activity "$T-again" --yes 2>&1); then fail "shutdown of an asleep namespace into a new activity was accepted"
+elif grep -q "already asleep" <<<"$out" && [[ ! -d $KUBESLEEP_DIR/activities/$T-again/ ]]; then ok "new activity refuses to back up an asleep namespace"
+else fail "asleep refusal: $out"; fi
 
 # --- another context name for the same cluster (extra context file, no credentials copied) ---
 cur=$(kubectl config current-context)
@@ -234,7 +237,18 @@ mkdir -p "$TMP/evil/x"; echo hi >"$TMP/evil/x/a"
 tar -C "$TMP/evil" -czf "$TMP/evil.tar.gz" --transform 's,^x/a$,x/../../escaped,' x x/a
 tar -tzf "$TMP/evil.tar.gz" | grep -q '\.\./' || fail "test setup: evil archive has no ../ path"
 set +e; KUBESLEEP_DIR=$TMP/state4 "$KS" --import "$TMP/evil.tar.gz" >/dev/null 2>&1; rc=$?; set -e
-[[ $rc != 0 ]] && ok "--import rejects paths outside the activity" || fail "--import accepted a bad path"
+[[ $rc != 0 && ! -e $TMP/escaped && ! -e $TMP/state4/escaped ]] && ok "--import rejects paths outside the activity" || fail "--import accepted a bad path"
+# a link listed first in a big archive: the check once missed it (grep -q + pipefail = SIGPIPE)
+mkdir -p "$TMP/linky/act"; ln -s /etc/hostname "$TMP/linky/act/a-link"
+for i in $(seq 1 3000); do : >"$TMP/linky/act/f$i"; done
+tar -C "$TMP/linky" -czf "$TMP/linky.tar.gz" act/a-link act
+if out=$(KUBESLEEP_DIR=$TMP/state6 "$KS" --import "$TMP/linky.tar.gz" 2>&1); then fail "--import unpacked a big archive with a link"
+else grep -q "links or special files" <<<"$out" && [[ ! -e $TMP/state6/activities/act ]] && ok "--import rejects links in big archives" || fail "--import link check: $out"; fi
+# names in a backup become kubectl arguments: a name like --server=... must be refused
+mkdir -p "$TMP/state5/activities"; cp -r "$TMP/state1/activities/$T" "$TMP/state5/activities/"
+echo "Deployment --server=https://192.0.2.1 1" >>"$TMP/state5/activities/$T/$c/$A.backup"
+if out=$(KUBESLEEP_DIR=$TMP/state5 "$KS" "$A" --restore --activity "$T" --cluster "$c" --dry-run 2>&1); then fail "restore accepted a backup with a flag as a name"
+else grep -q "bad line" <<<"$out" && ok "restore refuses bad names in a backup" || fail "bad-name check: $out"; fi
 
 # --- wrong cluster is refused ---
 sed -i 's|^cluster_id=.*|cluster_id=00000000-other-cluster|' "$TMP/state2/activities/$T/$c/meta.txt"
