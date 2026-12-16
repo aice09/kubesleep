@@ -1,0 +1,80 @@
+{{- include "kubesleep.validate" . }}
+{{- $common := list "--cluster" "in-cluster" "--yes" "--no-color" }}
+{{- if .Values.wait }}{{ $common = concat $common (list "--wait" "--timeout" (toString .Values.timeout)) }}{{ end }}
+{{- $common = concat $common .Values.extraArgs }}
+{{- $sleepArgs := concat .Values.namespaces (list "--shutdown" "--activity" "sleep-%Y%m%d-%H%M") $common }}
+{{- if .Values.all }}
+{{- $sleepArgs = concat (list "--all" "--exclude" (join "," (append .Values.exclude .Release.Namespace))) (list "--shutdown" "--activity" "sleep-%Y%m%d-%H%M") $common }}
+{{- end }}
+{{- $wakeArgs := concat .Values.namespaces (list "--restore") $common }}
+{{- range $job := list (dict "name" "sleep" "cfg" .Values.sleep "args" $sleepArgs) (dict "name" "wake" "cfg" .Values.wake "args" $wakeArgs) }}
+{{- if $job.cfg.enabled }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "kubesleep.fullname" $ }}-{{ $job.name }}
+  labels: {{- include "kubesleep.labels" $ | nindent 4 }}
+spec:
+  schedule: {{ $job.cfg.schedule | quote }}
+  {{- with $.Values.timeZone }}
+  timeZone: {{ . | quote }}
+  {{- end }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ $.Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ $.Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: {{ $.Chart.Name }}
+            app.kubernetes.io/instance: {{ $.Release.Name }}
+            app.kubernetes.io/component: {{ $job.name }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "kubesleep.serviceAccountName" $ }}
+          {{- with $.Values.imagePullSecrets }}
+          imagePullSecrets: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: kubesleep
+              image: "{{ $.Values.image.repository }}:{{ default $.Chart.AppVersion $.Values.image.tag }}"
+              imagePullPolicy: {{ $.Values.image.pullPolicy }}
+              args: {{- toYaml $job.args | nindent 16 }}
+              env:
+                - {name: KUBESLEEP_DIR, value: /var/lib/kubesleep}
+                - {name: KUBECACHEDIR, value: /tmp/kube-cache}
+                - {name: TMPDIR, value: /tmp}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources: {{- toYaml $.Values.resources | nindent 16 }}
+              volumeMounts:
+                - {name: state, mountPath: /var/lib/kubesleep}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: state
+              persistentVolumeClaim:
+                claimName: {{ include "kubesleep.claimName" $ }}
+            - name: tmp
+              emptyDir: {}
+          {{- with $.Values.nodeSelector }}
+          nodeSelector: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $.Values.tolerations }}
+          tolerations: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $.Values.affinity }}
+          affinity: {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}
+{{- end }}

@@ -198,8 +198,36 @@ git init -q --bare "$TMP/state-repo.git"
 "$KS" --push --activity "$T" --repo "file://$TMP/state-repo.git" >/dev/null
 KUBESLEEP_DIR=$TMP/state2 "$KS" --pull --activity "$T" --repo "file://$TMP/state-repo.git" >/dev/null
 cmp -s "$TMP/state1/activities/$T/"*"/$A.backup" "$TMP/state2/activities/$T/"*"/$A.backup" && ok "--push then --pull on another dir gives the same backup" || fail "push/pull"
-KUBESLEEP_DIR=$TMP/state3 "$KS" --import "$KUBESLEEP_DIR/archives/$T.tar.gz" >/dev/null && ok "--import" || fail "--import"
-set +e; KUBESLEEP_DIR=$TMP/state3 "$KS" --import "$KUBESLEEP_DIR/archives/$T.tar.gz" >/dev/null 2>&1; rc=$?; set -e
+# --repo-branch / --repo-path / --set-repo
+"$KS" --push --activity "$T" --repo "file://$TMP/state-repo.git" --repo-branch backups --repo-path k8s/prod >/dev/null
+git --git-dir "$TMP/state-repo.git" ls-tree -r --name-only backups | grep -qx "k8s/prod/$T.tar.gz" && ok "--repo-branch and --repo-path put the archive where asked" || fail "--repo-branch/--repo-path"
+KUBESLEEP_DIR=$TMP/state5 "$KS" --set-repo "file://$TMP/state-repo.git" --repo-branch backups --repo-path k8s/prod >/dev/null
+KUBESLEEP_DIR=$TMP/state5 "$KS" --pull --activity "$T" >/dev/null && ok "--set-repo is used by --pull" || fail "--set-repo"
+
+# --add-cluster / --clusters / --check / --remove-cluster
+KCFILE=${KUBECONFIG:-$HOME/.kube/config}; KCFILE=${KCFILE%%:*}
+"$KS" --add-cluster e2e --kubeconfig "$KCFILE" --context "$(kubectl config current-context)" >/dev/null && ok "--add-cluster saves and checks a cluster" || fail "--add-cluster"
+"$KS" --clusters | grep -q "^e2e " && ok "--clusters lists it" || fail "--clusters"
+"$KS" --check --cluster e2e | grep -q "ready to use" && ok "--check --cluster" || fail "--check"
+"$KS" "$B" --backup --activity via-name --cluster e2e >/dev/null && [[ -f $KUBESLEEP_DIR/activities/via-name/e2e/$B.backup ]] && ok "--cluster NAME uses the saved cluster" || fail "--cluster NAME"
+set +e; "$KS" --add-cluster e2e --kubeconfig "$KCFILE" >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "--add-cluster refuses to replace without --force" || fail "--add-cluster replaced"
+"$KS" --remove-cluster e2e >/dev/null && ! "$KS" --clusters | grep -q "^e2e " && ok "--remove-cluster" || fail "--remove-cluster"
+cat >"$TMP/far.yaml" <<'EOF'
+apiVersion: v1
+kind: Config
+clusters: [{name: far, cluster: {server: "https://192.0.2.1:6443", insecure-skip-tls-verify: true}}]
+users: [{name: nobody, user: {}}]
+contexts: [{name: far, context: {cluster: far, user: nobody}}]
+current-context: far
+EOF
+out=$("$KS" --check --kubeconfig "$TMP/far.yaml" 2>&1 || true)
+grep -q "cannot open TCP 192.0.2.1:6443" <<<"$out" && ok "--check explains an unreachable API server" || fail "--check unreachable: $out"
+d=$(date +%Y%m%d)
+"$KS" "$B" --backup --activity "pat-%Y%m%d" >/dev/null && [[ -d $KUBESLEEP_DIR/activities/pat-$d ]] && ok "--activity date patterns" || fail "--activity pattern"
+
+KUBESLEEP_DIR=$TMP/state3 "$KS" --import "$TMP/state1/archives/$T.tar.gz" >/dev/null && ok "--import" || fail "--import"
+set +e; KUBESLEEP_DIR=$TMP/state3 "$KS" --import "$TMP/state1/archives/$T.tar.gz" >/dev/null 2>&1; rc=$?; set -e
 [[ $rc != 0 ]] && ok "--import refuses to overwrite" || fail "--import overwrote"
 mkdir -p "$TMP/evil/x"; echo hi >"$TMP/evil/x/a"
 # GNU tar strips ../ when creating, so rename the member on the way in

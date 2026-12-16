@@ -1,0 +1,14 @@
+kubesleep is scheduled.
+{{- if .Values.sleep.enabled }}
+  sleep:  {{ .Values.sleep.schedule }} {{ .Values.timeZone }}  →  {{ if .Values.all }}all namespaces (except {{ join ", " (append .Values.exclude .Release.Namespace) }}){{ else }}{{ join ", " .Values.namespaces }}{{ end }}
+{{- end }}
+{{- if .Values.wake.enabled }}
+  wake:   {{ .Values.wake.schedule }} {{ .Values.timeZone }}
+{{- end }}
+
+Try it now, without waiting for the schedule:
+  kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "kubesleep.fullname" . }}-sleep sleep-now
+  kubectl -n {{ .Release.Namespace }} logs -f job/sleep-now
+  kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "kubesleep.fullname" . }}-wake wake-now
+
+Backups are kept on the PVC {{ include "kubesleep.claimName" . }} (it is not deleted by helm uninstall).

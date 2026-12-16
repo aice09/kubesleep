@@ -1,0 +1,48 @@
+# Namespaces to put to sleep. On wake-up they are restored in this order.
+namespaces: []
+# Or every namespace that has something to stop (system and infrastructure namespaces
+# are always skipped, and so is the namespace this chart runs in).
+all: false
+exclude: []
+
+sleep:
+  enabled: true
+  schedule: "0 20 * * 1-5"     # weekdays 20:00
+wake:
+  enabled: true
+  schedule: "0 7 * * 1-5"      # weekdays 07:00
+# Time zone for both schedules, e.g. Asia/Manila. Empty: the controller's (usually UTC).
+timeZone: ""
+
+wait: true
+timeout: 600                    # seconds per wait
+extraArgs: []                   # more kubesleep options, e.g. [--force]
+
+image:
+  repository: ghcr.io/aice09/kubesleep
+  tag: ""                       # default: the chart's appVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Backups must survive between the sleep and the wake-up job.
+persistence:
+  size: 100Mi
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  existingClaim: ""
+
+rbac:
+  create: true
+serviceAccount:
+  create: true
+  name: ""
+
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+
+resources:
+  requests: {cpu: 10m, memory: 32Mi}
+  limits: {memory: 128Mi}
+nodeSelector: {}
+tolerations: []
+affinity: {}

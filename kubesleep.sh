@@ -3,7 +3,7 @@
 # on one or more clusters. Needs bash 4.2+, kubectl, tar; git only for --push/--pull.
 set -euo pipefail
 
-VERSION=0.4.0
+VERSION=0.5.0
 SYSTEM_NS=" kube-system kube-public kube-node-lease "
 
 usage() {
@@ -29,6 +29,15 @@ Cluster commands (use the current kubectl context, or --context):
     CNPG Poolers                     -> 0 instances
     CNPG Clusters (PostgreSQL)       -> hibernated (data kept)
 
+Cluster setup (do this once per cluster, then use --cluster NAME everywhere):
+  --add-cluster NAME    Save a cluster under a short name: its kubeconfig (--kubeconfig),
+                        context (--context), optional SSH jump host (--ssh) and optional
+                        login command (--login). Then runs --check.
+  --clusters            List the saved clusters.
+  --remove-cluster NAME Forget a saved cluster (its activities stay).
+  --check               Test the connection: kubeconfig, network/firewall, SSH tunnel,
+                        login, and the permissions kubesleep needs.
+
 Archive commands (no cluster access):
   --list                List activities, clusters, namespaces and archives.
   --tar                 Pack the activity folder into archives/<activity>.tar.gz.
@@ -37,7 +46,8 @@ Archive commands (no cluster access):
   --import FILE         Unpack an archive you copied another way (scp, USB, other repo).
 
 Options:
-  --activity NAME       Activity (maintenance session) name. Default for --backup and
+  --activity NAME       Activity (maintenance session) name; date patterns allowed
+                        (sleep-%Y%m%d-%H%M). Default for --backup and
                         --shutdown: YYYYMMDD-maintenance. Default for --restore/--status:
                         the newest activity of this cluster that has the namespace.
   --all                 With --backup/--shutdown: every namespace that has something to
@@ -45,12 +55,21 @@ Options:
   --exclude NS[,NS]     With --all: leave these namespaces out.
   --context CTX         kubectl context to use (default: current context).
   --kubeconfig FILE     kubeconfig to use (default: kubectl's own default).
-  --cluster NAME        Folder name for this cluster (default: the context name).
-                        Set it when two clusters share a context name, e.g. kubespray's
-                        kubernetes-admin@cluster.local.
+  --cluster NAME        Which cluster: a name saved with --add-cluster (its kubeconfig,
+                        context, SSH and login are used). Also the folder name for its
+                        backups (default: the context name).
+  --ssh USER@HOST       Reach the API server through an SSH tunnel via this host (a jump
+                        host or a control-plane node). Uses your ssh keys and ~/.ssh/config.
+  --login CMD           Command that logs in to the cluster (e.g. "aws sso login",
+                        "kubelogin ..."). Run when the cluster says the login has expired.
   --dir DIR             Base directory (default: $KUBESLEEP_DIR, else /var/lib/kubesleep
                         if writable, else ~/.local/state/kubesleep).
-  --repo URL            Git repo for archives (default: $KUBESLEEP_REPO).
+  --repo URL            Git repo for archives: any git remote (GitHub, GitLab, Gitea,
+                        Bitbucket, your own server), ssh (git@host:me/repo.git) or https.
+                        Default: --set-repo, else $KUBESLEEP_REPO.
+  --repo-branch BRANCH  Branch to push to / pull from (default: the repo's default branch).
+  --repo-path DIR       Folder inside the repo (default: archives).
+  --set-repo URL        Save --repo (and --repo-branch, --repo-path) as your default.
   --wait                Wait until pods are gone (shutdown) or ready (restore).
   --timeout SECONDS     Per-wait timeout (default: 300).
   --dry-run             Show the plan; write and change nothing.
@@ -70,7 +89,8 @@ Examples:
   kubesleep --push --activity 2026-12-20-maint --repo git@github.com:me/k8s-state.git
   kubesleep --restore --activity 2026-12-20-maint --wait
   kubesleep sample --restore
-  kubesleep app1 --shutdown --context prod --cluster prod-n1
+  kubesleep --add-cluster prod --kubeconfig ~/.kube/prod.yaml --ssh ops@bastion.example.com
+  kubesleep app1 --shutdown --cluster prod
 
 Exit codes: 0 ok, 1 error, 2 usage error.
 More examples with output: EXAMPLES.md
@@ -79,7 +99,7 @@ EOF
 
 # ---------- output ----------
 
-C_RED= C_GRN= C_YEL= C_BLU= C_DIM= C_B= C_0=
+C_RED='' C_GRN='' C_YEL='' C_BLU='' C_DIM='' C_B='' C_0=''
 setup_colors() {
   if [[ -t 1 && -z ${NO_COLOR:-} && $NOCOLOR == 0 ]]; then
     C_RED=$'\e[31m' C_GRN=$'\e[32m' C_YEL=$'\e[33m' C_BLU=$'\e[34m' C_DIM=$'\e[2m' C_B=$'\e[1m' C_0=$'\e[0m'
@@ -102,10 +122,11 @@ _kubesleep() {
     --context) COMPREPLY=($(compgen -W "$(kubectl config get-contexts -o name 2>/dev/null)" -- "$cur")); return ;;
     --kubeconfig|--import|--dir) COMPREPLY=($(compgen -f -- "$cur")); return ;;
     --activity) COMPREPLY=($(compgen -W "$(kubesleep --list 2>/dev/null | awk 'NR>2 && NF>1 && $1 != "ACTIVITY" {print $1}')" -- "$cur")); return ;;
-    --timeout|--cluster|--repo|--exclude) return ;;
+    --cluster|--remove-cluster) COMPREPLY=($(compgen -W "$(kubesleep --clusters 2>/dev/null | awk 'NR>1 {print $1}')" -- "$cur")); return ;;
+    --timeout|--repo|--exclude|--ssh|--login|--add-cluster) return ;;
   esac
   if [[ $cur == -* ]]; then
-    COMPREPLY=($(compgen -W "--backup --shutdown --restore --status --list --tar --push --pull --import --activity --all --exclude --context --kubeconfig --cluster --dir --repo --wait --timeout --dry-run --yes --force --no-color --completion --help --version" -- "$cur"))
+    COMPREPLY=($(compgen -W "--backup --shutdown --restore --status --list --tar --push --pull --import --set-repo --repo-branch --repo-path --activity --all --exclude --context --kubeconfig --cluster --add-cluster --clusters --remove-cluster --check --ssh --login --dir --repo --wait --timeout --dry-run --yes --force --no-color --completion --help --version" -- "$cur"))
   else
     COMPREPLY=($(compgen -W "$(kubectl get namespaces -o name 2>/dev/null | cut -d/ -f2)" -- "$cur"))
   fi
@@ -116,8 +137,8 @@ EOF
 
 # ---------- arguments ----------
 
-CMD= ACTIVITY= CONTEXT= KCFG= CLUSTER= IMPORT_FILE= EXCLUDE=
-DIR=${KUBESLEEP_DIR:-} REPO=${KUBESLEEP_REPO:-}
+CMD='' ACTIVITY='' CONTEXT='' KCFG='' CLUSTER='' IMPORT_FILE='' EXCLUDE='' SSH_TARGET='' LOGIN_CMD='' NEW_CLUSTER=''
+DIR=${KUBESLEEP_DIR:-} REPO='' REPO_BRANCH='' REPO_PATH=''
 WAIT=0 TIMEOUT=300 DRY=0 FORCE=0 YES=0 ALL=0 NOCOLOR=0
 NAMESPACES=()
 
@@ -127,12 +148,21 @@ while (($#)); do
   case $1 in
     --backup|--shutdown|--restore|--status|--list|--tar|--push|--pull) set_cmd "${1#--}" ;;
     --import) need "$@"; set_cmd import; IMPORT_FILE=$2; shift ;;
+    --add-cluster) need "$@"; set_cmd add-cluster; NEW_CLUSTER=$2; shift ;;
+    --remove-cluster) need "$@"; set_cmd remove-cluster; NEW_CLUSTER=$2; shift ;;
+    --clusters) set_cmd clusters ;;
+    --check) set_cmd check ;;
+    --ssh) need "$@"; SSH_TARGET=$2; shift ;;
+    --login) need "$@"; LOGIN_CMD=$2; shift ;;
     --activity) need "$@"; ACTIVITY=$2; shift ;;
     --context) need "$@"; CONTEXT=$2; shift ;;
     --kubeconfig) need "$@"; KCFG=$2; shift ;;
     --cluster) need "$@"; CLUSTER=$2; shift ;;
     --dir) need "$@"; DIR=$2; shift ;;
     --repo) need "$@"; REPO=$2; shift ;;
+    --repo-branch) need "$@"; REPO_BRANCH=$2; shift ;;
+    --repo-path) need "$@"; REPO_PATH=$2; shift ;;
+    --set-repo) need "$@"; set_cmd set-repo; REPO=$2; shift ;;
     --timeout) need "$@"; TIMEOUT=$2; shift ;;
     --exclude) need "$@"; EXCLUDE=$2; shift ;;
     --all) ALL=1 ;;
@@ -155,8 +185,14 @@ setup_colors
 [[ $TIMEOUT =~ ^[0-9]+$ ]] || usage_err "--timeout must be a number of seconds"
 # names become directory names: keep them to a safe character set
 safe_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._@-]*$ ]]; }
+# --activity may hold date patterns, e.g. sched-%Y%m%d-%H%M (used by the Helm chart's CronJobs)
+[[ $ACTIVITY != *%* ]] || ACTIVITY=$(date +"$ACTIVITY")
 [[ -z $ACTIVITY ]] || safe_name "$ACTIVITY" || usage_err "bad --activity name: $ACTIVITY (letters, digits, . _ @ -)"
 [[ -z $CLUSTER ]] || safe_name "$CLUSTER" || usage_err "bad --cluster name: $CLUSTER (letters, digits, . _ @ -)"
+[[ -z $REPO_BRANCH || $REPO_BRANCH =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || usage_err "bad --repo-branch: $REPO_BRANCH"
+[[ -z $REPO_PATH || ( $REPO_PATH =~ ^[A-Za-z0-9._/-]+$ && $REPO_PATH != *..* && $REPO_PATH != /* ) ]] || usage_err "bad --repo-path: $REPO_PATH (a relative folder)"
+[[ -z $NEW_CLUSTER ]] || safe_name "$NEW_CLUSTER" || usage_err "bad cluster name: $NEW_CLUSTER (letters, digits, . _ @ -)"
+[[ -z $SSH_TARGET || $SSH_TARGET =~ ^[A-Za-z0-9._@-]+$ ]] || usage_err "bad --ssh target: $SSH_TARGET (use user@host, or a Host alias from ~/.ssh/config)"
 for ns in ${NAMESPACES[@]+"${NAMESPACES[@]}"}; do
   [[ $ns =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || usage_err "bad namespace name: $ns"
 done
@@ -171,7 +207,29 @@ if [[ -z $DIR ]]; then
 fi
 ACT_ROOT=$DIR/activities ARCH=$DIR/archives
 
-kc() { kubectl ${CONTEXT:+--context "$CONTEXT"} ${KCFG:+--kubeconfig "$KCFG"} "$@"; }
+KC_EXTRA=()
+kc() { kubectl ${CONTEXT:+--context "$CONTEXT"} ${KCFG:+--kubeconfig "$KCFG"} ${KC_EXTRA[@]+"${KC_EXTRA[@]}"} "$@"; }
+
+# Things to undo when the script exits (temp files, the SSH tunnel).
+CLEANUP=()
+cleanup_all() { local c; for c in ${CLEANUP[@]+"${CLEANUP[@]}"}; do eval "$c" || true; done; }
+trap cleanup_all EXIT
+CLUSTERS_DIR=$DIR/clusters
+
+# Repo settings: command line, then --set-repo file, then environment.
+load_repo_conf() {
+  local key val
+  if [[ -f $DIR/repo.conf ]]; then
+    while IFS='=' read -r key val; do
+      case $key in
+        url) [[ -n $REPO ]] || REPO=$val ;;
+        branch) [[ -n $REPO_BRANCH ]] || REPO_BRANCH=$val ;;
+        path) [[ -n $REPO_PATH ]] || REPO_PATH=$val ;;
+      esac
+    done <"$DIR/repo.conf"
+  fi
+  REPO=${REPO:-${KUBESLEEP_REPO:-}} REPO_PATH=${REPO_PATH:-archives}
+}
 
 confirm() {
   ((DRY || YES)) && return 0
@@ -213,16 +271,103 @@ kind_available() { [[ -n ${AVAILABLE[$1]:-} ]]; }
 
 # ---------- cluster identity ----------
 
-resolve_cluster() {
-  local ctx k
+# A cluster saved with --add-cluster: fill in what the command line did not give.
+load_cluster_conf() {
+  local f=$CLUSTERS_DIR/$CLUSTER.conf key val
+  [[ -n $CLUSTER && -f $f ]] || return 0
+  while IFS='=' read -r key val; do
+    case $key in
+      kubeconfig) [[ -n $KCFG ]] || KCFG=$val ;;
+      context) [[ -n $CONTEXT ]] || CONTEXT=$val ;;
+      ssh) [[ -n $SSH_TARGET ]] || SSH_TARGET=$val ;;
+      login) [[ -n $LOGIN_CMD ]] || LOGIN_CMD=$val ;;
+    esac
+  done <"$f"
+  [[ -z $KCFG || -f $KCFG ]] || die "cluster $CLUSTER: kubeconfig $KCFG not found (copy it there, or --add-cluster $CLUSTER --force with the new path)"
+}
+
+# Explain a kubectl connection error in plain words.
+diagnose() {
+  case $1 in
+    *Unauthorized*|*"must be logged in"*|*"Please enter Username"*|*"provide credentials"*|*expired*|*"exec plugin"*|*"getting credentials"*|*"executable"*not*found*)
+      echo "Login problem: the credentials in the kubeconfig were refused or have expired.${LOGIN_CMD:+ The login command '$LOGIN_CMD' did not fix it.}
+Log in again (e.g. aws sso login / gcloud auth login / az login / kubelogin), or save a login
+command for this cluster: kubesleep --add-cluster NAME ... --login \"<command>\"" ;;
+    *Forbidden*|*forbidden*)
+      echo "Permission problem: you are logged in, but this user may not do that. Run 'kubesleep --check' to see which permissions are missing." ;;
+    *x509*|*certificate*)
+      echo "TLS problem: the API server certificate does not match the address used. Through an SSH tunnel kubesleep sets the right name itself; otherwise check the server: line of the kubeconfig." ;;
+    *"connection refused"*|*"i/o timeout"*|*"no route to host"*|*"dial tcp"*|*"TLS handshake timeout"*|*"Unable to connect"*|*"no such host"*)
+      echo "Network problem: this machine cannot reach the API server.
+- Is it on another network or region? Open the firewall for TCP $API_HOST:$API_PORT from here, use the VPN,
+  or go through SSH: kubesleep --add-cluster NAME --kubeconfig FILE --ssh user@jump-host
+- Or run kubesleep on a host next to the cluster (see README: Where to run it)." ;;
+    *) echo "kubectl said: $1" ;;
+  esac
+}
+
+# Parse host and port of the API server from the kubeconfig.
+api_endpoint() {
+  local hp
+  SERVER=$(kc config view --minify -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)
+  if [[ -z $SERVER && -n ${KUBERNETES_SERVICE_HOST:-} ]]; then SERVER=https://$KUBERNETES_SERVICE_HOST:${KUBERNETES_SERVICE_PORT:-443}; fi
+  hp=${SERVER#*://}; hp=${hp%%/*}
+  API_HOST=${hp%:*} API_PORT=443
+  [[ $hp == *:* ]] && API_PORT=${hp##*:}
+  return 0
+}
+
+open_tunnel() {
+  [[ -n $SSH_TARGET && ${#KC_EXTRA[@]} == 0 ]] || return 0
+  local lport sock
+  command -v ssh >/dev/null || die "--ssh needs the ssh client"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    lport=$((20000 + RANDOM % 20000))
+    (exec 3<>"/dev/tcp/127.0.0.1/$lport") 2>/dev/null || break
+  done
+  sock=$(mktemp -u "${TMPDIR:-/tmp}/kubesleep-ssh.XXXXXX")
+  if ! ssh -f -N -M -S "$sock" -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ConnectTimeout=15 \
+       -L "127.0.0.1:$lport:$API_HOST:$API_PORT" "$SSH_TARGET"; then
+    die "SSH tunnel to $SSH_TARGET failed. Check that 'ssh $SSH_TARGET' works from here (keys, ~/.ssh/config,
+firewall to port 22), and that $SSH_TARGET can reach $API_HOST:$API_PORT."
+  fi
+  CLEANUP+=("ssh -S '$sock' -O exit '$SSH_TARGET' 2>/dev/null")
+  # keep TLS checking: the certificate is for the real API address, not 127.0.0.1
+  KC_EXTRA=(--server "https://127.0.0.1:$lport" --tls-server-name "$API_HOST")
+  TUNNEL="via $SSH_TARGET (127.0.0.1:$lport → $API_HOST:$API_PORT)"
+}
+
+# Connect (tunnel, login) and read the cluster ID. Sets CTX_NAME SERVER CLUSTER_ID.
+connect() {
+  local ctx out
+  load_cluster_conf
   ctx=${CONTEXT:-$(kc config current-context 2>/dev/null || true)}
-  [[ -n $ctx ]] || die "no kubectl context: set one or pass --context"
-  SERVER=$(kc config view --minify -o jsonpath='{.clusters[0].cluster.server}')
-  # the kube-system UID is the same from every machine and unique per cluster; the URL is not
-  CLUSTER_ID=$(kc get namespace kube-system -o jsonpath='{.metadata.uid}' 2>/dev/null) \
-    || die "cannot reach the cluster of context $ctx ($SERVER)"
-  [[ -n $CLUSTER ]] || CLUSTER=$(printf '%s' "$ctx" | tr -c 'A-Za-z0-9._@-' '_')
+  if [[ -z $ctx ]]; then
+    [[ -n ${KUBERNETES_SERVICE_HOST:-} ]] || die "no kubectl context: set one, pass --context, or use --cluster NAME (see --add-cluster)"
+    ctx=in-cluster   # running in a pod: kubectl uses the pod's service account
+  fi
   CTX_NAME=$ctx
+  api_endpoint
+  open_tunnel
+  # the kube-system UID is the same from every machine and unique per cluster; the URL is not
+  if ! out=$(kc get namespace kube-system -o jsonpath='{.metadata.uid}' 2>&1 </dev/null); then
+    if [[ -n $LOGIN_CMD && $(diagnose "$out") == Login* ]]; then
+      info "Login expired; running: $LOGIN_CMD"
+      bash -c "$LOGIN_CMD" </dev/tty || die "login command failed: $LOGIN_CMD"
+      out=$(kc get namespace kube-system -o jsonpath='{.metadata.uid}' 2>&1 </dev/null) || die "cannot reach cluster ${CLUSTER:-$ctx} ($SERVER):
+$(diagnose "$out")"
+    else
+      die "cannot reach cluster ${CLUSTER:-$ctx} ($SERVER):
+$(diagnose "$out")"
+    fi
+  fi
+  CLUSTER_ID=$out
+}
+
+resolve_cluster() {
+  local k
+  connect
+  [[ -n $CLUSTER ]] || CLUSTER=$(printf '%s' "$CTX_NAME" | tr -c 'A-Za-z0-9._@-' '_')
   declare -gA AVAILABLE=()
   local apis
   apis=$(kc api-resources -o name 2>/dev/null || true)
@@ -297,6 +442,8 @@ apply_value() { # kind name value
   esac
   if ((DRY)); then return 0; fi
   echo "$(date -u +%FT%TZ) ${USER:-$(id -un)} kubectl -n $NS ${args[*]}" >>"$CDIR/log.txt"
+  # only kubectl's error text is wanted (shown on failure), not its normal output
+  # shellcheck disable=SC2069
   kc -n "$NS" "${args[@]}" 2>&1 >/dev/null
 }
 
@@ -540,13 +687,13 @@ operators or the restore itself. Leave it running, or pass --force if you are su
     backup)
       write_meta
       for NS in "${NAMESPACES[@]}"; do
-        if ((DRY)); then head1 "$NS"; grep -v '^#' <<<"${SNAP[$NS]}" | sed 's/^/  /'; continue; fi
+        if ((DRY)); then head1 "$NS"; { grep -v '^#' <<<"${SNAP[$NS]}" || info "(nothing to save)"; } | sed 's/^/  /'; continue; fi
         printf '%s\n' "${SNAP[$NS]}" >"$CDIR/$NS.backup.tmp" && mv "$CDIR/$NS.backup.tmp" "$CDIR/$NS.backup"
         okline "$NS: $(grep -vc '^#' "$CDIR/$NS.backup") objects saved"
       done ;;
     shutdown)
       local tmp total=0 n
-      tmp=$(mktemp); trap "rm -f '$tmp'" EXIT
+      tmp=$(mktemp); CLEANUP+=("rm -f '$tmp'")
       for NS in "${NAMESPACES[@]}"; do
         printf '%s\n' "${SNAP[$NS]}" >"$tmp"
         PLAN[$NS]=$(plan_shutdown "$tmp")
@@ -661,39 +808,153 @@ cmd_import() {
 }
 
 repo_sync() {
-  [[ -n $REPO ]] || usage_err "no repo: pass --repo URL or set KUBESLEEP_REPO"
-  local r=$DIR/repo
-  if [[ -d $r/.git ]]; then
-    [[ $(git -C "$r" remote get-url origin) == "$REPO" ]] || die "$r is a clone of $(git -C "$r" remote get-url origin), not $REPO; move it away or use another --dir"
-    if git -C "$r" ls-remote --heads origin | grep -q .; then git -C "$r" pull -q --rebase; fi
-  else
-    mkdir -p "$DIR"
-    git clone -q "$REPO" "$r" 2> >(grep -v 'cloned an empty repository' >&2)
+  load_repo_conf
+  [[ -n $REPO ]] || usage_err "no repo: pass --repo URL, save one with --set-repo URL, or set KUBESLEEP_REPO"
+  command -v git >/dev/null || die "--push/--pull need git"
+  # one clone per repo URL, so switching repos never mixes them up
+  local r
+  r=$DIR/repos/$(printf '%s' "$REPO" | tr -c 'A-Za-z0-9._-' '_')
+  REPO_DIR=$r
+  if [[ ! -d $r/.git ]]; then
+    mkdir -p "$DIR/repos"
+    git clone -q "$REPO" "$r" 2> >(grep -v 'cloned an empty repository' >&2) \
+      || die "could not clone $REPO. Check the URL and your access (ssh key or https token / credential helper)."
+  fi
+  if [[ -n $REPO_BRANCH ]]; then
+    if git -C "$r" ls-remote --exit-code --heads origin "$REPO_BRANCH" >/dev/null; then
+      git -C "$r" fetch -q origin "$REPO_BRANCH" && git -C "$r" checkout -q -B "$REPO_BRANCH" "origin/$REPO_BRANCH"
+    else
+      git -C "$r" checkout -q -B "$REPO_BRANCH"   # new branch, created on push
+    fi
+  elif git -C "$r" ls-remote --heads origin | grep -q .; then
+    git -C "$r" pull -q --rebase
   fi
 }
 
 cmd_push() {
   cmd_tar
   repo_sync
-  local r=$DIR/repo id=()
-  mkdir -p "$r/archives"
-  cp "$ARCH/$ACTIVITY.tar.gz" "$r/archives/"
-  git -C "$r" add "archives/$ACTIVITY.tar.gz"
+  local r=$REPO_DIR id=()
+  mkdir -p "$r/$REPO_PATH"
+  cp "$ARCH/$ACTIVITY.tar.gz" "$r/$REPO_PATH/"
+  git -C "$r" add "$REPO_PATH/$ACTIVITY.tar.gz"
   if git -C "$r" diff --cached --quiet; then okline "repo already has this archive"; return 0; fi
   git -C "$r" config user.email >/dev/null || id=(-c user.name=kubesleep -c "user.email=kubesleep@$(hostname)")
   git -C "$r" ${id[@]+"${id[@]}"} commit -q -m "kubesleep: $ACTIVITY from $(hostname) at $(date -u +%FT%TZ)"
-  git -C "$r" push -q origin HEAD
-  okline "pushed archives/$ACTIVITY.tar.gz to $REPO"
+  git -C "$r" push -q origin "HEAD${REPO_BRANCH:+:refs/heads/$REPO_BRANCH}" \
+    || die "push to $REPO failed. Check write access (ssh key / token) and branch protection."
+  okline "pushed $REPO_PATH/$ACTIVITY.tar.gz to $REPO${REPO_BRANCH:+ (branch $REPO_BRANCH)}"
 }
 
 cmd_pull() {
   repo_sync
-  local f=$DIR/repo/archives/$ACTIVITY.tar.gz
-  [[ -f $f ]] || die "no archives/$ACTIVITY.tar.gz in $REPO"
+  local f=$REPO_DIR/$REPO_PATH/$ACTIVITY.tar.gz
+  [[ -f $f ]] || die "no $REPO_PATH/$ACTIVITY.tar.gz in $REPO${REPO_BRANCH:+ (branch $REPO_BRANCH)}"
   cmd_import "$f"
 }
 
+cmd_set_repo() {
+  mkdir -p "$DIR"
+  { echo "url=$REPO"; echo "branch=$REPO_BRANCH"; echo "path=${REPO_PATH:-archives}"; } >"$DIR/repo.conf"
+  okline "default repo: $REPO${REPO_BRANCH:+ · branch $REPO_BRANCH} · folder ${REPO_PATH:-archives}"
+  info "check access with: git ls-remote $REPO"
+}
+
+# ---------- cluster setup commands ----------
+
+cmd_add_cluster() {
+  local f=$CLUSTERS_DIR/$NEW_CLUSTER.conf
+  [[ ! -e $f ]] || ((FORCE)) || die "cluster $NEW_CLUSTER is already saved; use --force to replace it"
+  if [[ -n $KCFG ]]; then
+    [[ -f $KCFG ]] || die "kubeconfig not found: $KCFG"
+    KCFG=$(cd "$(dirname "$KCFG")" && pwd)/$(basename "$KCFG")
+  fi
+  if [[ -n $CONTEXT ]]; then
+    kc config get-contexts -o name | grep -qx "$CONTEXT" || die "context $CONTEXT is not in ${KCFG:-your kubeconfig}. Contexts there: $(kc config get-contexts -o name | paste -sd' ' -)"
+  else
+    CONTEXT=$(kc config current-context 2>/dev/null) || die "${KCFG:-your kubeconfig} has no current context; pass --context"
+  fi
+  mkdir -p "$CLUSTERS_DIR"
+  # only the path to the kubeconfig is stored, never the credentials themselves
+  { echo "# kubesleep cluster $NEW_CLUSTER, saved $(date -u +%FT%TZ)"
+    echo "kubeconfig=$KCFG"; echo "context=$CONTEXT"
+    echo "ssh=$SSH_TARGET"; echo "login=$LOGIN_CMD"; } >"$f.tmp"
+  mv "$f.tmp" "$f"
+  okline "saved cluster ${C_B}$NEW_CLUSTER${C_0}: context $CONTEXT${KCFG:+, kubeconfig $KCFG}${SSH_TARGET:+, via ssh $SSH_TARGET}${LOGIN_CMD:+, login: $LOGIN_CMD}"
+  CLUSTER=$NEW_CLUSTER
+  cmd_check
+  echo
+  info "Use it with: kubesleep NAMESPACE --shutdown --cluster $NEW_CLUSTER"
+}
+
+cmd_clusters() {
+  local f n key val kc_ ctx ssh login
+  printf '%-16s %-34s %-22s %-36s %s\n' NAME CONTEXT SSH KUBECONFIG LOGIN
+  for f in "$CLUSTERS_DIR"/*.conf; do
+    [[ -f $f ]] || continue
+    n=$(basename "$f" .conf) kc_=- ctx=- ssh=- login=-
+    while IFS='=' read -r key val; do
+      case $key in kubeconfig) kc_=${val:--} ;; context) ctx=${val:--} ;; ssh) ssh=${val:--} ;; login) login=${val:--} ;; esac
+    done <"$f"
+    printf '%-16s %-34s %-22s %-36s %s\n' "$n" "$ctx" "$ssh" "$kc_" "$login"
+  done
+}
+
+cmd_remove_cluster() {
+  local f=$CLUSTERS_DIR/$NEW_CLUSTER.conf
+  [[ -f $f ]] || die "no saved cluster $NEW_CLUSTER (see --clusters)"
+  rm -f "$f"
+  okline "forgot cluster $NEW_CLUSTER (its activities and backups are kept)"
+}
+
+cmd_check() {
+  local bad=0 out v r what
+  head1 "Checking cluster ${CLUSTER:-${CONTEXT:-(current context)}}"
+  load_cluster_conf
+  v=$(kubectl version --client -o yaml 2>/dev/null | sed -n 's/^ *gitVersion: //p' | head -1) || true
+  [[ -n $v ]] && okline "kubectl $v" || { failline "kubectl not found"; return 1; }
+  CTX_NAME=${CONTEXT:-$(kc config current-context 2>/dev/null || true)}
+  if [[ -n $CTX_NAME ]]; then okline "kubeconfig ${KCFG:-default} · context $CTX_NAME"
+  elif [[ -n ${KUBERNETES_SERVICE_HOST:-} ]]; then okline "running in a pod (service account)"; CTX_NAME=in-cluster
+  else failline "no context in ${KCFG:-the kubeconfig}: pass --context, or --kubeconfig with the file you copied"; return 1; fi
+  api_endpoint
+  if [[ -n $SSH_TARGET ]]; then
+    open_tunnel
+    okline "SSH tunnel $TUNNEL"
+  elif timeout 5 bash -c "exec 3<>/dev/tcp/$API_HOST/$API_PORT" 2>/dev/null; then
+    okline "API server reachable: $API_HOST:$API_PORT"
+  else
+    failline "cannot open TCP $API_HOST:$API_PORT from here (firewall, VPN, other region?)"
+    info "    open the port from this machine, or use --ssh user@jump-host, or run kubesleep next to the cluster"
+    return 1
+  fi
+  if out=$(kc get namespace kube-system -o jsonpath='{.metadata.uid}' 2>&1 </dev/null); then
+    who=$(kc auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || true)
+    okline "logged in${who:+ as $who} · cluster ID $out"
+  else
+    failline "$(diagnose "$out")"; return 1
+  fi
+  declare -gA AVAILABLE=()
+  local apis k; apis=$(kc api-resources -o name 2>/dev/null || true)
+  for k in "${!RES[@]}"; do grep -qx "${RES[$k]}" <<<"$apis" && AVAILABLE[$k]=1 || true; done
+  for what in "list namespaces" "list pods" "patch deployments.apps" "update deployments.apps --subresource=scale" \
+              "patch statefulsets.apps" "update statefulsets.apps --subresource=scale" "patch cronjobs.batch" "patch jobs.batch" \
+              ${AVAILABLE[CNPGCluster]:+"patch clusters.postgresql.cnpg.io" "patch poolers.postgresql.cnpg.io" "patch scheduledbackups.postgresql.cnpg.io"} \
+              ${AVAILABLE[ScaledObject]:+"patch scaledobjects.keda.sh" "patch scaledjobs.keda.sh"}; do
+    # shellcheck disable=SC2086
+    if r=$(kc auth can-i $what -A 2>/dev/null) && [[ $r == yes* ]]; then okline "may ${what/ --subresource=scale/ (scale)}"
+    else failline "may not ${what/ --subresource=scale/ (scale)}"; bad=1; fi
+  done
+  if ((bad)); then echo "${C_YEL}⚠ some permissions are missing: kubesleep will fail on those objects${C_0}"; return 1; fi
+  echo "${C_GRN}${C_B}✔ ready to use${C_0}"
+}
+
 case $CMD in
+  add-cluster) cmd_add_cluster ;;
+  clusters) cmd_clusters ;;
+  set-repo) cmd_set_repo ;;
+  remove-cluster) cmd_remove_cluster ;;
+  check) cmd_check ;;
   backup|shutdown|restore|status) cmd_cluster ;;
   list) cmd_list ;;
   tar) need_activity; cmd_tar ;;

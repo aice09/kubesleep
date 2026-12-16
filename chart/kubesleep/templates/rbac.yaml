@@ -1,0 +1,55 @@
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "kubesleep.serviceAccountName" . }}
+  labels: {{- include "kubesleep.labels" . | nindent 4 }}
+---
+{{- end }}
+{{- if .Values.rbac.create }}
+# Exactly what kubesleep reads and changes; it never creates or deletes objects.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "kubesleep.fullname" . }}
+  labels: {{- include "kubesleep.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [namespaces, pods]
+    verbs: [get, list]
+  - apiGroups: [apps]
+    resources: [deployments, statefulsets]
+    verbs: [get, list, patch]
+  - apiGroups: [apps]
+    resources: [deployments/scale, statefulsets/scale]
+    verbs: [get, update, patch]
+  - apiGroups: [apps]
+    resources: [daemonsets]
+    verbs: [list]
+  - apiGroups: [batch]
+    resources: [cronjobs, jobs]
+    verbs: [get, list, patch]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters, poolers, scheduledbackups]
+    verbs: [get, list, patch]
+  - apiGroups: [keda.sh]
+    resources: [scaledobjects, scaledjobs]
+    verbs: [get, list, patch]
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "kubesleep.fullname" . }}
+  labels: {{- include "kubesleep.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "kubesleep.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "kubesleep.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

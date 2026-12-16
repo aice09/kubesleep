@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0 - 2026-12-17
+
+### Added
+- Named clusters: `--add-cluster NAME` saves a kubeconfig path, context, optional SSH jump host and login command, then checks them. Also `--clusters`, `--remove-cluster`, and `--cluster NAME` to use one.
+- `--check` tests kubectl, the kubeconfig, network reach to the API server, the SSH tunnel, the login and every permission kubesleep needs, with a fix for each failure.
+- `--ssh USER@HOST` reaches an API server through an SSH tunnel, opened and closed by kubesleep, with TLS still checked against the real server name.
+- `--login CMD` runs when the cluster refuses an expired login, then retries.
+- Connection errors are explained: network or firewall, login, TLS, permissions.
+- Git options: `--repo-branch`, `--repo-path`, and `--set-repo` to save a default repo. Works with any Git server over SSH or HTTPS.
+- `--activity` accepts date patterns (`sleep-%Y%m%d-%H%M`).
+- In-cluster mode, using the pod's service account.
+- Docker image (Alpine, kubectl checked by SHA-256, non-root) and a Helm chart that sleeps and wakes namespaces on a schedule, with least-privilege RBAC.
+- Documentation site (MkDocs) on GitHub Pages, and SECURITY.md.
+- CI: shellcheck, helm lint, mkdocs, Trivy (repo, Dockerfile, chart, secrets, image), CodeQL for workflows, and an end-to-end test on kind with CNPG, KEDA, metrics-server and the Helm chart. Dependabot for actions, the base image and docs tools. Release workflow publishes the image and chart to ghcr.io.
+
+### Fixed
+- kubectl could stop and ask for a username and password when a kubeconfig had no credentials. kubesleep now reports it as a login problem.
+- `--backup --dry-run` of a namespace with nothing to save exited with an error.
+
+### Changed
+- Git clones are kept per repo URL in `$KUBESLEEP_DIR/repos/` (was `repo/`).
+
 ## 0.4.0 - 2026-12-17
 
 ### Added

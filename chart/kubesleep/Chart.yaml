@@ -1,0 +1,9 @@
+apiVersion: v2
+name: kubesleep
+description: Put namespaces to sleep and wake them up on a schedule (scale to zero and back, exactly as they were)
+type: application
+version: 0.5.0
+appVersion: "0.5.0"
+home: https://aice09.github.io/kubesleep/
+sources: [https://github.com/aice09/kubesleep]
+keywords: [scale-to-zero, maintenance, downscaler, cnpg, keda]
