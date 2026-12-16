@@ -1,34 +1,128 @@
-#!/bin/sh
-# End-to-end check against a real cluster: creates and deletes a scratch namespace.
-set -eu
-NS=kubesleep-test-$$
-S="$(dirname "$0")/kubesleep.sh"
-F=$(mktemp -u)
-trap 'kubectl delete ns "$NS" --wait=false >/dev/null; rm -f "$F"' EXIT
+#!/usr/bin/env bash
+# End-to-end test against the current kubectl cluster. Creates two scratch
+# namespaces (deleted at the end) and uses only temporary directories.
+#   ./test.sh                 basic test (~1 minute)
+#   TEST_CNPG=1 ./test.sh     also hibernates and wakes a 1-instance CNPG cluster
+#                             (needs the CNPG operator and a default-capable StorageClass:
+#                              TEST_STORAGE_CLASS=<name>)
+set -euo pipefail
+KS="$(cd "$(dirname "$0")" && pwd)/kubesleep.sh"
+A=kubesleep-test-a-$$ B=kubesleep-test-b-$$ T=test-activity
+TMP=$(mktemp -d)
+export KUBESLEEP_DIR=$TMP/state1
+cleanup() { kubectl delete ns "$A" "$B" --wait=false >/dev/null 2>&1 || true; rm -rf "$TMP"; }
+trap cleanup EXIT
 
-kubectl create ns "$NS" >/dev/null
-kubectl -n "$NS" create deployment web --image=registry.k8s.io/pause:3.10 --replicas=2 >/dev/null
-kubectl -n "$NS" create deployment idle --image=registry.k8s.io/pause:3.10 --replicas=0 >/dev/null
-kubectl -n "$NS" create cronjob on --image=busybox --schedule='0 0 * * *' -- true >/dev/null
-kubectl -n "$NS" create cronjob off --image=busybox --schedule='0 0 * * *' -- true >/dev/null
-kubectl -n "$NS" patch cronjob off --type=merge -p '{"spec":{"suspend":true}}' >/dev/null
-kubectl -n "$NS" create job run --image=registry.k8s.io/pause:3.10 >/dev/null
-sleep 3
+pass=0
+ok()   { echo "ok   $1"; pass=$((pass + 1)); }
+fail() { echo "FAIL $1"; exit 1; }
+check() { [[ $2 == "$3" ]] && ok "$1" || fail "$1: got '$2' want '$3'"; }
+get() { kubectl -n "$1" get "$2" -o jsonpath="$3"; }
 
-get() { kubectl -n "$NS" get "$1" -o jsonpath="$2"; }
-check() { [ "$2" = "$3" ] || { echo "FAIL $1: got '$2' want '$3'"; exit 1; }; echo "ok   $1"; }
+# --- help and usage ---
+out=$("$KS" --help)
+for v in --backup --shutdown --restore --status --list --tar --push --pull --import --activity --context --cluster --dry-run --wait; do
+  grep -q -- "$v" <<<"$out" || fail "--help misses $v"
+done
+ok "--help lists every command and option"
+set +e; "$KS" app1 --bogus >/dev/null 2>&1; rc=$?; set -e
+check "unknown option exits 2" "$rc" 2
 
-sh "$S" "$NS" --shutdown "$F"
-check "web scaled to 0"   "$(get deploy/web '{.spec.replicas}')" 0
-check "cronjob suspended" "$(get cronjob/on '{.spec.suspend}')" true
-check "job suspended"     "$(get job/run '{.spec.suspend}')" true
-if sh "$S" "$NS" --shutdown "$F" 2>/dev/null; then echo "FAIL second shutdown overwrote backup"; exit 1; fi
-echo "ok   second shutdown refused"
+# --- fixtures ---
+kubectl create ns "$A" >/dev/null; kubectl create ns "$B" >/dev/null
+kubectl -n "$A" create deployment web --image=registry.k8s.io/pause:3.10 --replicas=2 >/dev/null
+kubectl -n "$A" create deployment idle --image=registry.k8s.io/pause:3.10 --replicas=0 >/dev/null
+kubectl -n "$A" apply -f - >/dev/null <<'EOF'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db}
+spec:
+  replicas: 1
+  serviceName: db
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec: {containers: [{name: c, image: registry.k8s.io/pause:3.10}]}
+EOF
+kubectl -n "$A" create cronjob on --image=busybox --schedule='0 0 * * *' -- true >/dev/null
+kubectl -n "$A" create cronjob off --image=busybox --schedule='0 0 * * *' -- true >/dev/null
+kubectl -n "$A" patch cronjob off --type=merge -p '{"spec":{"suspend":true}}' >/dev/null
+kubectl -n "$A" create job run --image=registry.k8s.io/pause:3.10 >/dev/null
+kubectl -n "$B" create deployment api --image=registry.k8s.io/pause:3.10 --replicas=1 >/dev/null
+if [[ ${TEST_CNPG:-0} == 1 ]]; then
+  kubectl -n "$A" apply -f - >/dev/null <<EOF
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: {name: pg}
+spec:
+  instances: 1
+  storage: {size: 1Gi${TEST_STORAGE_CLASS:+, storageClass: $TEST_STORAGE_CLASS}}
+EOF
+  kubectl -n "$A" wait clusters.postgresql.cnpg.io/pg --for=condition=Ready --timeout=300s >/dev/null
+fi
+kubectl -n "$A" rollout status deploy/web --timeout=120s >/dev/null
+kubectl -n "$A" rollout status sts/db --timeout=120s >/dev/null
 
-sh "$S" "$NS" --restore "$F"
-check "web back to 2"          "$(get deploy/web '{.spec.replicas}')" 2
-check "idle stays 0"           "$(get deploy/idle '{.spec.replicas}')" 0
-check "cronjob on resumed"     "$(get cronjob/on '{.spec.suspend}')" false
-check "cronjob off stays off"  "$(get cronjob/off '{.spec.suspend}')" true
-check "job resumed"            "$(get job/run '{.spec.suspend}')" false
-echo PASS
+# --- dry run changes nothing ---
+"$KS" "$A" --shutdown --activity "$T" --dry-run >/dev/null 2>&1
+check "dry-run keeps web at 2" "$(get "$A" deploy/web '{.spec.replicas}')" 2
+[[ ! -e $KUBESLEEP_DIR/activities/$T ]] && ok "dry-run writes no files" || fail "dry-run wrote files"
+
+# --- shutdown two namespaces into one activity ---
+set +e; "$KS" "$A" --shutdown --activity "$T" </dev/null >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "shutdown without a terminal needs --yes" || fail "shutdown ran without confirmation"
+"$KS" "$A" "$B" --shutdown --activity "$T" --yes --wait 2>/dev/null
+check "web scaled to 0"           "$(get "$A" deploy/web '{.spec.replicas}')" 0
+check "statefulset scaled to 0"   "$(get "$A" sts/db '{.spec.replicas}')" 0
+check "cronjob suspended"         "$(get "$A" cronjob/on '{.spec.suspend}')" true
+check "running job suspended"     "$(get "$A" job/run '{.spec.suspend}')" true
+check "second namespace scaled"   "$(get "$B" deploy/api '{.spec.replicas}')" 0
+n=$(kubectl -n "$A" get pods --field-selector=status.phase=Running -o name | wc -l)
+check "--wait left no running pods" "$n" 0
+if [[ ${TEST_CNPG:-0} == 1 ]]; then
+  check "CNPG hibernated" "$(get "$A" clusters.postgresql.cnpg.io/pg '{.metadata.annotations.cnpg\.io/hibernation}')" on
+fi
+set +e; "$KS" "$A" --shutdown --activity "$T" --yes >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "second shutdown refused (backup kept)" || fail "second shutdown overwrote the backup"
+out=$("$KS" --status --activity "$T"); grep -q " ASLEEP$" <<<"$out" && ok "--status shows ASLEEP" || fail "--status"
+out=$("$KS" --list); grep "$T" <<<"$out" | grep -q "$A $B" && ok "--list shows both namespaces in the activity" || fail "--list"
+
+# --- archive, push, pull, import ---
+"$KS" --tar --activity "$T" >/dev/null
+[[ -f $KUBESLEEP_DIR/archives/$T.tar.gz ]] && ok "--tar made the archive" || fail "--tar"
+git init -q --bare "$TMP/state-repo.git"
+"$KS" --push --activity "$T" --repo "file://$TMP/state-repo.git" >/dev/null
+KUBESLEEP_DIR=$TMP/state2 "$KS" --pull --activity "$T" --repo "file://$TMP/state-repo.git" >/dev/null
+cmp -s "$TMP/state1/activities/$T/"*"/$A.backup" "$TMP/state2/activities/$T/"*"/$A.backup" && ok "--push then --pull on another dir gives the same backup" || fail "push/pull"
+KUBESLEEP_DIR=$TMP/state3 "$KS" --import "$KUBESLEEP_DIR/archives/$T.tar.gz" >/dev/null && ok "--import" || fail "--import"
+set +e; KUBESLEEP_DIR=$TMP/state3 "$KS" --import "$KUBESLEEP_DIR/archives/$T.tar.gz" >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "--import refuses to overwrite" || fail "--import overwrote"
+mkdir -p "$TMP/evil/x"; echo hi >"$TMP/evil/x/a"
+# GNU tar strips ../ when creating, so rename the member on the way in
+tar -C "$TMP/evil" -czf "$TMP/evil.tar.gz" --transform 's,^x/a$,x/../../escaped,' x x/a
+tar -tzf "$TMP/evil.tar.gz" | grep -q '\.\./' || fail "test setup: evil archive has no ../ path"
+set +e; KUBESLEEP_DIR=$TMP/state4 "$KS" --import "$TMP/evil.tar.gz" >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "--import rejects paths outside the activity" || fail "--import accepted a bad path"
+
+# --- wrong cluster is refused ---
+c=$(ls "$TMP/state2/activities/$T")
+sed -i 's|^server=.*|server=https://other-cluster:6443|' "$TMP/state2/activities/$T/$c/meta.txt"
+set +e; KUBESLEEP_DIR=$TMP/state2 "$KS" --restore --activity "$T" --yes >/dev/null 2>&1; rc=$?; set -e
+[[ $rc != 0 ]] && ok "restore refused on a different API server" || fail "restore ran on the wrong cluster"
+
+# --- restore everything from the pulled copy (no namespace, no activity: newest) ---
+KUBESLEEP_DIR=$TMP/state3 "$KS" --restore --yes --wait
+check "web back to 2"           "$(get "$A" deploy/web '{.spec.replicas}')" 2
+check "idle stays 0"            "$(get "$A" deploy/idle '{.spec.replicas}')" 0
+check "statefulset back to 1"   "$(get "$A" sts/db '{.status.readyReplicas}')" 1
+check "cronjob resumed"         "$(get "$A" cronjob/on '{.spec.suspend}')" false
+check "suspended cronjob stays" "$(get "$A" cronjob/off '{.spec.suspend}')" true
+check "job resumed"             "$(get "$A" job/run '{.spec.suspend}')" false
+check "second namespace back"   "$(get "$B" deploy/api '{.spec.replicas}')" 1
+if [[ ${TEST_CNPG:-0} == 1 ]]; then
+  check "CNPG woken up" "$(get "$A" clusters.postgresql.cnpg.io/pg '{.metadata.annotations.cnpg\.io/hibernation}')" ""
+  check "CNPG ready"    "$(get "$A" clusters.postgresql.cnpg.io/pg '{.status.readyInstances}')" 1
+fi
+out=$(KUBESLEEP_DIR=$TMP/state3 "$KS" --status); grep -qvE " OK$|^(NAMESPACE|Cluster:|Folder:)" <<<"$out" && fail "--status not all OK after restore" || ok "--status all OK after restore"
+
+echo "PASS ($pass checks)"
