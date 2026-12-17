@@ -24,5 +24,7 @@ USER 1000:1000
 ENV KUBESLEEP_DIR=/var/lib/kubesleep
 VOLUME /var/lib/kubesleep
 WORKDIR /home/kubesleep
+# a run-once CLI, not a service: nothing to health-check
+HEALTHCHECK NONE
 ENTRYPOINT ["kubesleep"]
 CMD ["--help"]
