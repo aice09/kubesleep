@@ -101,7 +101,7 @@ if [[ ${TEST_CNPG:-0} == 1 ]]; then
   kubectl -n "$A" apply -f - >/dev/null <<'EOF'
 apiVersion: postgresql.cnpg.io/v1
 kind: Pooler
-metadata: {name: pg-rw}
+metadata: {name: pg-pool}
 spec:
   cluster: {name: pg}
   instances: 1
@@ -117,13 +117,13 @@ spec:
 EOF
   kubectl -n "$A" exec pg-1 -c postgres -- psql -qtAc "create table t(x int); insert into t values (42)" >/dev/null
   # the operator creates the Pooler's Deployment a moment later
-  for _ in $(seq 60); do kubectl -n "$A" get deploy/pg-rw >/dev/null 2>&1 && break; sleep 2; done
-  if ! kubectl -n "$A" get deploy/pg-rw >/dev/null 2>&1; then
-    kubectl -n "$A" get pooler pg-rw -o yaml | sed -n '/^status:/,$p'
+  for _ in $(seq 60); do kubectl -n "$A" get deploy/pg-pool >/dev/null 2>&1 && break; sleep 2; done
+  if ! kubectl -n "$A" get deploy/pg-pool >/dev/null 2>&1; then
+    kubectl -n "$A" get pooler pg-pool -o yaml | sed -n '/^status:/,$p'
     kubectl -n "$A" get events --sort-by=.lastTimestamp | tail -15
-    kubectl -n cnpg-system logs deploy/cnpg-controller-manager --tail=400 | grep -iE 'pooler|pg-rw|error' | tail -20
+    kubectl -n cnpg-system logs deploy/cnpg-controller-manager --tail=400 | grep -iE 'pooler|pg-pool|error' | tail -20
   fi
-  kubectl -n "$A" rollout status deploy/pg-rw --timeout=180s >/dev/null
+  kubectl -n "$A" rollout status deploy/pg-pool --timeout=180s >/dev/null
 fi
 kubectl -n "$A" rollout status deploy/web --timeout=120s >/dev/null
 kubectl -n "$A" rollout status sts/db --timeout=120s >/dev/null
@@ -163,7 +163,7 @@ if [[ ${TEST_KEDA:-0} == 1 ]]; then
   check "KEDA ScaledJob paused" "$(get "$A" scaledjob/keda-job '{.metadata.annotations.autoscaling\.keda\.sh/paused}')" true
 fi
 if [[ ${TEST_CNPG:-0} == 1 ]]; then
-  check "CNPG Pooler at 0" "$(get "$A" pooler/pg-rw '{.spec.instances}')" 0
+  check "CNPG Pooler at 0" "$(get "$A" pooler/pg-pool '{.spec.instances}')" 0
   check "CNPG ScheduledBackup suspended" "$(get "$A" scheduledbackup/pg-daily '{.spec.suspend}')" true
   check "CNPG pods gone" "$(kubectl -n "$A" get pods -l cnpg.io/cluster=pg -o name | grep -c pg-1 || true)" 0
 fi
@@ -275,7 +275,7 @@ if [[ ${TEST_CNPG:-0} == 1 ]]; then
   check "CNPG woken up" "$(get "$A" clusters.postgresql.cnpg.io/pg '{.metadata.annotations.cnpg\.io/hibernation}')" ""
   check "CNPG ready"    "$(get "$A" clusters.postgresql.cnpg.io/pg '{.status.readyInstances}')" 1
   check "CNPG data kept" "$(kubectl -n "$A" exec pg-1 -c postgres -- psql -qtAc 'select x from t')" 42
-  check "CNPG Pooler back to 1" "$(get "$A" pooler/pg-rw '{.spec.instances}')" 1
+  check "CNPG Pooler back to 1" "$(get "$A" pooler/pg-pool '{.spec.instances}')" 1
   check "CNPG ScheduledBackup active" "$(get "$A" scheduledbackup/pg-daily '{.spec.suspend}')" false
 fi
 if [[ ${TEST_HPA:-0} == 1 ]]; then
