@@ -18,7 +18,7 @@ kubectl -n "$APP" create cronjob nightly --image=busybox --schedule='0 2 * * *' 
 kubectl -n "$APP" rollout status deploy/web --timeout=120s >/dev/null
 
 kubectl create ns "$NS" >/dev/null
-helm install ks "$ROOT/chart/kubesleep" -n "$NS" --wait \
+helm install ks "$ROOT/chart/kubesleep" -n "$NS" \
   --set "namespaces={$APP}" --set image.repository=kubesleep --set image.tag=chart-test --set image.pullPolicy=Never >/dev/null
 echo "ok   chart installed"
 

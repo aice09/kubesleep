@@ -7,6 +7,9 @@ The Helm chart runs kubesleep **inside the cluster** as two CronJobs:
 
 The backups are kept on a PVC, so wake-up uses exactly what the sleep saved.
 
+!!! note "Do not use `helm install --wait`"
+    Many storage classes bind a PVC only when the first pod uses it (`WaitForFirstConsumer`), and here that is the first scheduled job. `--wait` would wait for that bind and time out.
+
 ```sh
 helm install kubesleep oci://ghcr.io/aice09/charts/kubesleep \
   --namespace kubesleep --create-namespace \
