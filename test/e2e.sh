@@ -118,6 +118,11 @@ EOF
   kubectl -n "$A" exec pg-1 -c postgres -- psql -qtAc "create table t(x int); insert into t values (42)" >/dev/null
   # the operator creates the Pooler's Deployment a moment later
   for _ in $(seq 60); do kubectl -n "$A" get deploy/pg-rw >/dev/null 2>&1 && break; sleep 2; done
+  if ! kubectl -n "$A" get deploy/pg-rw >/dev/null 2>&1; then
+    kubectl -n "$A" get pooler pg-rw -o yaml | sed -n '/^status:/,$p'
+    kubectl -n "$A" get events --sort-by=.lastTimestamp | tail -15
+    kubectl -n cnpg-system logs deploy/cnpg-controller-manager --tail=400 | grep -iE 'pooler|pg-rw|error' | tail -20
+  fi
   kubectl -n "$A" rollout status deploy/pg-rw --timeout=180s >/dev/null
 fi
 kubectl -n "$A" rollout status deploy/web --timeout=120s >/dev/null
