@@ -116,6 +116,8 @@ spec:
   cluster: {name: pg}
 EOF
   kubectl -n "$A" exec pg-1 -c postgres -- psql -qtAc "create table t(x int); insert into t values (42)" >/dev/null
+  # the operator creates the Pooler's Deployment a moment later
+  for _ in $(seq 60); do kubectl -n "$A" get deploy/pg-rw >/dev/null 2>&1 && break; sleep 2; done
   kubectl -n "$A" rollout status deploy/pg-rw --timeout=180s >/dev/null
 fi
 kubectl -n "$A" rollout status deploy/web --timeout=120s >/dev/null
