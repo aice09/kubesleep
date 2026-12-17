@@ -1,0 +1,9 @@
+# Go CVEs in the upstream kubectl binary (dl.k8s.io), not in kubesleep. No kubectl release
+# has the fixed golang.org/x/net yet (v1.38.0 ships v0.63.0). kubectl only talks to your own
+# API server. The entries expire, so CI fails again on that date: bump KUBECTL_VERSION in the
+# Dockerfile (and its SHA-256 lines) once a fixed kubectl is out.
+CVE-2026-97044 exp:2027-02-28
+CVE-2026-97047 exp:2027-02-28
+CVE-2026-97048 exp:2027-02-28
+CVE-2026-97049 exp:2027-02-28
+CVE-2026-97053 exp:2027-02-28
