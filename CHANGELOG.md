@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - 2026-12-17
+## 0.5.0 - 2026-12-18
 
 ### Added
 - Named clusters: `--add-cluster NAME` saves a kubeconfig path, context, optional SSH jump host and login command, then checks them. Also `--clusters`, `--remove-cluster`, and `--cluster NAME` to use one.
@@ -35,6 +35,10 @@
 - KEDA objects are unpaused before workloads are scaled on restore, so `paused-replicas` no longer holds them at 0.
 - `--check` tests the rights in the NAMESPACEs given (RoleBindings), and tests `watch` and `scale` instead of `patch`.
 - The `--login` retry failed when there was no terminal (`/dev/tty`).
+- `--all` stopped at the first namespace that was already asleep. It now skips it.
+- The Deployment that a CNPG Pooler owns was saved and scaled too, next to the Pooler itself. It is now left to the Pooler.
+- In a container, an unreadable kubeconfig was reported as "no context". It now says the file cannot be read and how to run the container as your own user.
+- `--pull` printed Git hints when the remote's default branch did not exist.
 - kubectl could stop and ask for a username and password when a kubeconfig had no credentials. kubesleep now reports it as a login problem.
 - `--backup --dry-run` of a namespace with nothing to save exited with an error.
 

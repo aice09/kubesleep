@@ -10,10 +10,10 @@
 #   TEST_ALL=1    --all / --exclude in dry-run mode (reads every namespace)
 set -euo pipefail
 KS=${KS:-"$(cd "$(dirname "$0")/.." && pwd)/kubesleep.sh"}
-A=kubesleep-test-a-$$ B=kubesleep-test-b-$$ T=test-activity
+A=kubesleep-test-a-$$ B=kubesleep-test-b-$$ C=kubesleep-test-c-$$ T=test-activity
 TMP=$(mktemp -d)
 export KUBESLEEP_DIR=$TMP/state1
-cleanup() { kubectl delete ns "$A" "$B" --wait=false >/dev/null 2>&1 || true; rm -rf "$TMP"; }
+cleanup() { kubectl delete ns "$A" "$B" "$C" --ignore-not-found --wait=false >/dev/null 2>&1 || true; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 pass=0
@@ -129,7 +129,11 @@ kubectl -n "$A" rollout status deploy/web --timeout=120s >/dev/null
 kubectl -n "$A" rollout status sts/db --timeout=120s >/dev/null
 
 if [[ ${TEST_ALL:-0} == 1 ]]; then
-  out=$("$KS" --all --exclude "$B" --shutdown --activity all-check --dry-run 2>&1)
+  # a namespace that is already asleep must be skipped, not stop the whole --all run
+  kubectl create ns "$C" >/dev/null
+  kubectl -n "$C" create deployment z --image=registry.k8s.io/pause:3.10 --replicas=0 >/dev/null
+  out=$("$KS" --all --exclude "$B" --shutdown --activity all-check --dry-run 2>&1) || fail "--all dry-run failed: $out"
+  grep -q "$C: already asleep, skipped" <<<"$out" && ok "--all skips an asleep namespace" || fail "--all asleep skip: $out"
   grep -q "▸ $A" <<<"$out" && ! grep -q "▸ $B" <<<"$out" && ok "--all picks namespaces, --exclude leaves one out" || fail "--all/--exclude: $out"
   grep -q "kube-system" <<<"$out" && fail "--all touched kube-system" || ok "--all skips system namespaces"
 fi
@@ -164,6 +168,7 @@ if [[ ${TEST_KEDA:-0} == 1 ]]; then
 fi
 if [[ ${TEST_CNPG:-0} == 1 ]]; then
   check "CNPG Pooler at 0" "$(get "$A" pooler/pg-pool '{.spec.instances}')" 0
+  grep -q '^Deployment pg-pool ' "$KUBESLEEP_DIR/activities/$T/"*"/$A.backup" && fail "the Pooler's Deployment is in the backup" || ok "the Pooler's own Deployment is left to the Pooler"
   check "CNPG ScheduledBackup suspended" "$(get "$A" scheduledbackup/pg-daily '{.spec.suspend}')" true
   check "CNPG pods gone" "$(kubectl -n "$A" get pods -l cnpg.io/cluster=pg -o name | grep -c pg-1 || true)" 0
 fi

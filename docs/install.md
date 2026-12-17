@@ -79,6 +79,7 @@ docker run --rm -it \
 - The named volume `kubesleep-state` keeps the backups between runs. **Without it the backups are lost when the container exits.**
 - For `--ssh` or `--push` over SSH, also mount your keys: `-v ~/.ssh:/home/kubesleep/.ssh:ro`.
 - If the API server is only reachable from the host network (VPN, `127.0.0.1`), add `--network host`.
+- Your kubeconfig is usually readable by you only (mode 600), and the image runs as uid 1000. If your uid is not 1000, add `--user $(id -u):$(id -g)`. With **rootless Podman**, add `--userns=keep-id` instead.
 
 A shell alias makes it feel like the script:
 

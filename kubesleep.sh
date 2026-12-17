@@ -296,6 +296,15 @@ load_cluster_conf() {
   [[ -z $KCFG || -f $KCFG ]] || die "cluster $CLUSTER: kubeconfig $KCFG not found (copy it there, or --add-cluster $CLUSTER --force with the new path)"
 }
 
+# Prints a message (and succeeds) when the kubeconfig exists but this user cannot read it.
+unreadable_kubeconfig() {
+  local f=${KCFG:-${KUBECONFIG:-}}
+  f=${f%%:*}; f=${f:-$HOME/.kube/config}
+  # a folder we cannot enter hides the file, so it looks missing rather than unreadable
+  [[ ( -e $f && ! -r $f ) || ( -d ${f%/*} && ! -x ${f%/*} ) ]] || return 1
+  echo "cannot read $f as user $(id -u) (file permissions). In a container, run it as your own user: Docker --user \$(id -u):\$(id -g), rootless Podman --userns=keep-id"
+}
+
 # Explain a kubectl connection error in plain words.
 diagnose() {
   case $1 in
@@ -353,7 +362,7 @@ connect() {
   load_cluster_conf
   ctx=${CONTEXT:-$(kc config current-context 2>/dev/null || true)}
   if [[ -z $ctx ]]; then
-    [[ -n ${KUBERNETES_SERVICE_HOST:-} ]] || die "no kubectl context: set one, pass --context, or use --cluster NAME (see --add-cluster)"
+    [[ -n ${KUBERNETES_SERVICE_HOST:-} ]] || die "$(unreadable_kubeconfig || echo "no kubectl context: set one, pass --context, or use --cluster NAME (see --add-cluster)")"
     ctx=in-cluster   # running in a pod: kubectl uses the pod's service account
   fi
   CTX_NAME=$ctx
@@ -425,8 +434,9 @@ snapshot() {
   echo "# kind name value"
   for k in $RESTORE_ORDER; do
     kind_available "$k" || continue
-    kc -n "$ns" get "${RES[$k]}" -o jsonpath="{range .items[*]}{.metadata.name}{\" \"}${FIELD[$k]}{\"\\n\"}{end}" \
-      | awk -v k="$k" -v d="${UNSET[$k]}" 'NF {print k, $1, (NF < 2 ? d : $2)}' || return 1
+    # name/owner-kind: a CNPG Pooler's Deployment belongs to the Pooler, which kubesleep scales itself
+    kc -n "$ns" get "${RES[$k]}" -o jsonpath="{range .items[*]}{.metadata.name}/{.metadata.ownerReferences[0].kind}{\" \"}${FIELD[$k]}{\"\\n\"}{end}" \
+      | awk -v k="$k" -v d="${UNSET[$k]}" 'NF { split($1, a, "/"); if (a[2] == "Pooler") next; print k, a[1], (NF < 2 ? d : $2) }' || return 1
   done
 }
 
@@ -663,6 +673,7 @@ pick_all_namespaces() {
     NS=$ns
     snap=$(snapshot "$ns") || { warn "$ns: could not read its state, skipped"; continue; }
     [[ $(grep -vc '^#' <<<"$snap") -gt 0 ]] || continue
+    if all_asleep "$snap"; then info "  - $ns: already asleep, skipped"; continue; fi
     NAMESPACES+=("$ns")
   done
   ((${#NAMESPACES[@]})) || die "no namespaces with anything to put to sleep"
@@ -870,7 +881,8 @@ repo_sync() {
   REPO_DIR=$r
   if [[ ! -d $r/.git ]]; then
     mkdir -p "$DIR/repos"
-    git clone -q "$REPO" "$r" 2> >(grep -v 'cloned an empty repository' >&2) \
+    git -c init.defaultBranch=main -c advice.defaultBranchName=false clone -q "$REPO" "$r" \
+      2> >(grep -vE 'cloned an empty repository|remote HEAD refers to nonexistent ref' >&2) \
       || die "could not clone $REPO. Check the URL and your access (ssh key or https token / credential helper)."
   fi
   if [[ -n $REPO_BRANCH ]]; then
@@ -969,7 +981,7 @@ cmd_check() {
   CTX_NAME=${CONTEXT:-$(kc config current-context 2>/dev/null || true)}
   if [[ -n $CTX_NAME ]]; then okline "kubeconfig ${KCFG:-default} · context $CTX_NAME"
   elif [[ -n ${KUBERNETES_SERVICE_HOST:-} ]]; then okline "running in a pod (service account)"; CTX_NAME=in-cluster
-  else failline "no context in ${KCFG:-the kubeconfig}: pass --context, or --kubeconfig with the file you copied"; return 1; fi
+  else failline "$(unreadable_kubeconfig || echo "no context in ${KCFG:-the kubeconfig}: pass --context, or --kubeconfig with the file you copied")"; return 1; fi
   api_endpoint
   if [[ -n $SSH_TARGET ]]; then
     open_tunnel
