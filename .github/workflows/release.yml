@@ -49,7 +49,7 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm package chart/kubesleep
           helm push kubesleep-*.tgz "oci://ghcr.io/${{ github.repository_owner }}/charts"
-      - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: |
             kubesleep.sh
